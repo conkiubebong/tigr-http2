@@ -1,0 +1,336 @@
+"""Tests for the http2 module.
+
+Run:
+  daomai run --strict --path . tests/test_http2.tg
+"""
+
+from http2 import (
+    FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS, FRAME_WINDOW_UPDATE,
+    FLAG_END_STREAM, FLAG_END_HEADERS,
+    Frame, encode_frame, decode_frame,
+    HpackEncoder, HpackDecoder,
+    Settings, encode_settings, decode_settings,
+)
+from http2._hpack import _encode_int, _decode_int
+
+
+# ---- test harness --------------------------------------------------------
+# Tally is a class — keep it module-level (definition only, not an instance).
+# The instance 't' is always a local variable inside main() so that the
+# module-level owned-value + raise restriction (E0390) is not triggered.
+
+class Tally:
+    checks: int
+    failures: int
+
+    def __init__(self) -> None:
+        self.checks = 0
+        self.failures = 0
+
+
+def check(t: Tally, name: str, cond: bool) -> None:
+    t.checks = t.checks + 1
+    if not cond:
+        t.failures = t.failures + 1
+        print("FAIL " + name)
+
+def check_eq_int(t: Tally, name: str, got: int, want: int) -> None:
+    if got != want:
+        print("  got  " + str(got))
+        print("  want " + str(want))
+    check(t, name, got == want)
+
+def check_eq_str(t: Tally, name: str, got: str, want: str) -> None:
+    if got != want:
+        print("  got  " + got)
+        print("  want " + want)
+    check(t, name, got == want)
+
+def lists_eq(a: list[int], b: list[int]) -> bool:
+    if len(a) != len(b):
+        return False
+    i: int = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return False
+        i = i + 1
+    return True
+
+def check_eq_bytes(t: Tally, name: str, got: list[int], want: list[int]) -> None:
+    ok: bool = lists_eq(got, want)
+    if not ok:
+        print("  got  len=" + str(len(got)))
+        print("  want len=" + str(len(want)))
+    check(t, name, ok)
+
+
+# =========================================================================
+# 1. Frame encode/decode round-trips
+# =========================================================================
+
+def test_frames(t: Tally) -> None:
+    # DATA frame, stream 1, END_STREAM, 5-byte payload
+    # Create the Frame with fresh payload; keep expected copy for comparison.
+    f_data: Frame = Frame(FRAME_DATA, FLAG_END_STREAM, 1,
+                          [0x68, 0x65, 0x6c, 0x6c, 0x6f])
+    enc_data: list[int] = encode_frame(f_data)
+    # 9-byte header: length=5, type=0, flags=1, stream=1; then "hello"
+    check_eq_bytes(t, "data frame wire",
+        enc_data,
+        [0, 0, 5, 0, 1, 0, 0, 0, 1, 0x68, 0x65, 0x6c, 0x6c, 0x6f])
+    dec_data: Frame = decode_frame(enc_data, 0)
+    check_eq_int(t, "data frame type",    dec_data.type,      FRAME_DATA)
+    check_eq_int(t, "data frame flags",   dec_data.flags,     FLAG_END_STREAM)
+    check_eq_int(t, "data frame stream",  dec_data.stream_id, 1)
+    check_eq_bytes(t, "data frame payload", dec_data.payload,
+                   [0x68, 0x65, 0x6c, 0x6c, 0x6f])
+
+    # HEADERS frame, stream 3, END_HEADERS, empty payload
+    f_hdr: Frame = Frame(FRAME_HEADERS, FLAG_END_HEADERS, 3, [])
+    enc_hdr: list[int] = encode_frame(f_hdr)
+    check_eq_bytes(t, "headers frame header",
+        enc_hdr, [0, 0, 0, 1, 4, 0, 0, 0, 3])
+    dec_hdr: Frame = decode_frame(enc_hdr, 0)
+    check_eq_int(t, "headers frame type",   dec_hdr.type,      FRAME_HEADERS)
+    check_eq_int(t, "headers frame flags",  dec_hdr.flags,     FLAG_END_HEADERS)
+    check_eq_int(t, "headers frame stream", dec_hdr.stream_id, 3)
+
+    # SETTINGS frame wrapping encoded settings payload.
+    # Encode settings twice: once to put in the frame, once for expected value.
+    s: Settings = Settings()
+    s.max_frame_size = 32768
+    enc_s1: list[int] = encode_settings(s)
+    enc_s2: list[int] = encode_settings(s)   # second copy for comparison
+    f_settings: Frame = Frame(FRAME_SETTINGS, 0, 0, enc_s1)
+    enc_settings: list[int] = encode_frame(f_settings)
+    dec_settings_frame: Frame = decode_frame(enc_settings, 0)
+    check_eq_int(t, "settings frame type",   dec_settings_frame.type,      FRAME_SETTINGS)
+    check_eq_int(t, "settings frame stream", dec_settings_frame.stream_id, 0)
+    check_eq_bytes(t, "settings payload roundtrip",
+                   dec_settings_frame.payload, enc_s2)
+
+    # WINDOW_UPDATE frame, stream 0, increment 65535
+    f_wu: Frame = Frame(FRAME_WINDOW_UPDATE, 0, 0, [0, 0, 0xff, 0xff])
+    enc_wu: list[int] = encode_frame(f_wu)
+    dec_wu: Frame = decode_frame(enc_wu, 0)
+    check_eq_int(t, "window_update type",    dec_wu.type,      FRAME_WINDOW_UPDATE)
+    check_eq_int(t, "window_update stream",  dec_wu.stream_id, 0)
+    check_eq_bytes(t, "window_update payload", dec_wu.payload, [0, 0, 0xff, 0xff])
+
+    # decode_frame with offset > 0 — prefix two junk bytes
+    f_data2: Frame = Frame(FRAME_DATA, FLAG_END_STREAM, 1,
+                           [0x68, 0x65, 0x6c, 0x6c, 0x6f])
+    enc_data2: list[int] = encode_frame(f_data2)
+    combined: list[int] = [0xde, 0xad]
+    for b in enc_data2:
+        combined.append(b)
+    dec_offset: Frame = decode_frame(combined, 2)
+    check_eq_int(t, "frame decode with offset type",   dec_offset.type,      FRAME_DATA)
+    check_eq_int(t, "frame decode with offset stream", dec_offset.stream_id, 1)
+
+
+# =========================================================================
+# 2. HPACK encode/decode round-trips for common headers
+# =========================================================================
+
+def test_hpack_roundtrip(t: Tally) -> None:
+    enc: HpackEncoder = HpackEncoder()
+    dec: HpackDecoder = HpackDecoder()
+
+    headers1: list[list[str]] = [
+        [":method", "GET"],
+        [":path", "/"],
+        [":scheme", "https"],
+        [":status", "200"],
+    ]
+    encoded1: list[int] = enc.encode(headers1)
+    decoded1: list[list[str]] = dec.decode(encoded1)
+
+    check_eq_int(t, "roundtrip header count", len(decoded1), 4)
+    check_eq_str(t, "roundtrip :method name",  decoded1[0][0], ":method")
+    check_eq_str(t, "roundtrip :method value", decoded1[0][1], "GET")
+    check_eq_str(t, "roundtrip :path name",    decoded1[1][0], ":path")
+    check_eq_str(t, "roundtrip :path value",   decoded1[1][1], "/")
+    check_eq_str(t, "roundtrip :scheme name",  decoded1[2][0], ":scheme")
+    check_eq_str(t, "roundtrip :scheme value", decoded1[2][1], "https")
+    check_eq_str(t, "roundtrip :status name",  decoded1[3][0], ":status")
+    check_eq_str(t, "roundtrip :status value", decoded1[3][1], "200")
+
+    # Custom header not in static table
+    enc2: HpackEncoder = HpackEncoder()
+    dec2: HpackDecoder = HpackDecoder()
+    headers2: list[list[str]] = [
+        ["content-type", "application/json"],
+        ["content-length", "42"],
+    ]
+    encoded2: list[int] = enc2.encode(headers2)
+    decoded2: list[list[str]] = dec2.decode(encoded2)
+    check_eq_int(t, "custom header count", len(decoded2), 2)
+    check_eq_str(t, "custom content-type name",    decoded2[0][0], "content-type")
+    check_eq_str(t, "custom content-type value",   decoded2[0][1], "application/json")
+    check_eq_str(t, "custom content-length name",  decoded2[1][0], "content-length")
+    check_eq_str(t, "custom content-length value", decoded2[1][1], "42")
+
+    # :method POST with custom path — exercises dynamic table on second encoding
+    enc3: HpackEncoder = HpackEncoder()
+    dec3: HpackDecoder = HpackDecoder()
+    headers3: list[list[str]] = [[":method", "POST"], [":path", "/api"]]
+    encoded3: list[int] = enc3.encode(headers3)
+    decoded3: list[list[str]] = dec3.decode(encoded3)
+    check_eq_str(t, "post method value",  decoded3[0][1], "POST")
+    check_eq_str(t, "post path value",    decoded3[1][1], "/api")
+
+
+# =========================================================================
+# 3. HPACK static table indexing
+# =========================================================================
+
+def test_hpack_static_table(t: Tally) -> None:
+    # :method GET is static table index 2 → single indexed byte 0x82
+    enc_a: HpackEncoder = HpackEncoder()
+    dec_a: HpackDecoder = HpackDecoder()
+    headers_a: list[list[str]] = [[":method", "GET"]]
+    encoded_a: list[int] = enc_a.encode(headers_a)
+    check_eq_int(t, "static index 2 single byte length", len(encoded_a), 1)
+    check_eq_int(t, "static index 2 byte value", encoded_a[0], 0x82)
+    decoded_a: list[list[str]] = dec_a.decode(encoded_a)
+    check_eq_str(t, "static decode :method name",  decoded_a[0][0], ":method")
+    check_eq_str(t, "static decode :method value", decoded_a[0][1], "GET")
+
+    # :path / is static table index 4 → 0x84
+    enc_b: HpackEncoder = HpackEncoder()
+    dec_b: HpackDecoder = HpackDecoder()
+    headers_b: list[list[str]] = [[":path", "/"]]
+    encoded_b: list[int] = enc_b.encode(headers_b)
+    check_eq_int(t, "static index 4 single byte length", len(encoded_b), 1)
+    check_eq_int(t, "static index 4 byte value", encoded_b[0], 0x84)
+    decoded_b: list[list[str]] = dec_b.decode(encoded_b)
+    check_eq_str(t, "static decode :path name",  decoded_b[0][0], ":path")
+    check_eq_str(t, "static decode :path value", decoded_b[0][1], "/")
+
+    # :status 200 is static table index 8 → 0x88
+    enc_c: HpackEncoder = HpackEncoder()
+    dec_c: HpackDecoder = HpackDecoder()
+    headers_c: list[list[str]] = [[":status", "200"]]
+    encoded_c: list[int] = enc_c.encode(headers_c)
+    check_eq_int(t, "static index 8 single byte length", len(encoded_c), 1)
+    check_eq_int(t, "static index 8 byte value", encoded_c[0], 0x88)
+    decoded_c: list[list[str]] = dec_c.decode(encoded_c)
+    check_eq_str(t, "static decode :status name",  decoded_c[0][0], ":status")
+    check_eq_str(t, "static decode :status value", decoded_c[0][1], "200")
+
+    # :method POST at index 3 → 0x83
+    enc_d: HpackEncoder = HpackEncoder()
+    headers_d: list[list[str]] = [[":method", "POST"]]
+    encoded_d: list[int] = enc_d.encode(headers_d)
+    check_eq_int(t, "static index 3 value", encoded_d[0], 0x83)
+
+
+# =========================================================================
+# 4. Settings encode/decode round-trips
+# =========================================================================
+
+def test_settings(t: Tally) -> None:
+    # Default settings round-trip
+    s1: Settings = Settings()
+    enc1: list[int] = encode_settings(s1)
+    check_eq_int(t, "settings default length", len(enc1), 36)   # 6 × 6 bytes
+    dec1: Settings = decode_settings(enc1)
+    check_eq_int(t, "settings header_table_size",     dec1.header_table_size,      4096)
+    check_eq_int(t, "settings enable_push",            dec1.enable_push,             1)
+    check_eq_int(t, "settings max_concurrent_streams", dec1.max_concurrent_streams,  0x7fffffff)
+    check_eq_int(t, "settings initial_window_size",    dec1.initial_window_size,     65535)
+    check_eq_int(t, "settings max_frame_size",         dec1.max_frame_size,          16384)
+    check_eq_int(t, "settings max_header_list_size",   dec1.max_header_list_size,    0x7fffffff)
+
+    # Modified settings
+    s2: Settings = Settings()
+    s2.header_table_size = 8192
+    s2.enable_push = 0
+    s2.max_frame_size = 32768
+    enc2: list[int] = encode_settings(s2)
+    dec2: Settings = decode_settings(enc2)
+    check_eq_int(t, "settings modified header_table_size", dec2.header_table_size, 8192)
+    check_eq_int(t, "settings modified enable_push",       dec2.enable_push,       0)
+    check_eq_int(t, "settings modified max_frame_size",    dec2.max_frame_size,    32768)
+
+    # Partial payload (only MAX_FRAME_SIZE = 32768)
+    partial: list[int] = [0, 0x5, 0, 0, 0x80, 0]
+    dec3: Settings = decode_settings(partial)
+    check_eq_int(t, "partial max_frame_size",         dec3.max_frame_size,   32768)
+    check_eq_int(t, "partial header_table_size keeps default", dec3.header_table_size, 4096)
+
+
+# =========================================================================
+# 5. Integer encoding edge cases (RFC 7541 §C.1)
+# =========================================================================
+
+def test_integer_encoding(t: Tally) -> None:
+    # §C.1.1  N=5, value=10 → single byte 0x0a
+    out1: list[int] = []
+    _encode_int(out1, 5, 0, 10)
+    check_eq_int(t, "int N5 v10 len",  len(out1), 1)
+    check_eq_int(t, "int N5 v10 byte", out1[0],   10)
+    ri1: list[int] = _decode_int(out1, 0, 5)
+    check_eq_int(t, "int N5 v10 decode", ri1[0], 10)
+
+    # Value exactly at prefix boundary: N=5, value=31 → [0x1f, 0x00]
+    out2: list[int] = []
+    _encode_int(out2, 5, 0, 31)
+    check_eq_int(t, "int N5 v31 len",   len(out2), 2)
+    check_eq_int(t, "int N5 v31 byte0", out2[0],   0x1f)
+    check_eq_int(t, "int N5 v31 byte1", out2[1],   0x00)
+    ri2: list[int] = _decode_int(out2, 0, 5)
+    check_eq_int(t, "int N5 v31 decode", ri2[0], 31)
+
+    # §C.1.3  N=5, value=1337 → [0x1f, 0x9a, 0x0a]
+    out3: list[int] = []
+    _encode_int(out3, 5, 0, 1337)
+    check_eq_int(t, "int N5 v1337 len",   len(out3), 3)
+    check_eq_int(t, "int N5 v1337 byte0", out3[0],   0x1f)
+    check_eq_int(t, "int N5 v1337 byte1", out3[1],   0x9a)
+    check_eq_int(t, "int N5 v1337 byte2", out3[2],   0x0a)
+    ri3: list[int] = _decode_int(out3, 0, 5)
+    check_eq_int(t, "int N5 v1337 decode", ri3[0], 1337)
+
+    # §C.1.2  N=8, value=42 → single byte 0x2a
+    out4: list[int] = []
+    _encode_int(out4, 8, 0, 42)
+    check_eq_int(t, "int N8 v42 len",  len(out4), 1)
+    check_eq_int(t, "int N8 v42 byte", out4[0],   42)
+    ri4: list[int] = _decode_int(out4, 0, 8)
+    check_eq_int(t, "int N8 v42 decode", ri4[0], 42)
+
+    # N=6, value=63 (boundary) → [0x3f, 0x00]
+    out5: list[int] = []
+    _encode_int(out5, 6, 0, 63)
+    check_eq_int(t, "int N6 v63 len",   len(out5), 2)
+    check_eq_int(t, "int N6 v63 byte0", out5[0],   0x3f)
+    check_eq_int(t, "int N6 v63 byte1", out5[1],   0x00)
+    ri5: list[int] = _decode_int(out5, 0, 6)
+    check_eq_int(t, "int N6 v63 decode", ri5[0], 63)
+
+    # Prefix flags preserved: N=6, flags=0x40, value=5
+    out6: list[int] = []
+    _encode_int(out6, 6, 0x40, 5)
+    check_eq_int(t, "int flags preserved", out6[0], 0x40 | 5)
+    ri6: list[int] = _decode_int(out6, 0, 6)
+    check_eq_int(t, "int flags decode", ri6[0], 5)
+
+
+# =========================================================================
+# main — Tally is local, no module-level owned value → raise is safe
+# =========================================================================
+
+def main() -> None:
+    t: Tally = Tally()
+    test_frames(t)
+    test_hpack_roundtrip(t)
+    test_hpack_static_table(t)
+    test_settings(t)
+    test_integer_encoding(t)
+    print("http2 tests: " + str(t.checks) + " checks, " + str(t.failures) + " failures")
+    # assert terminates the program without triggering E0390 (unlike raise)
+    assert t.failures == 0
+
+main()

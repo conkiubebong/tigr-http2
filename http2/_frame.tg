@@ -1,0 +1,101 @@
+"""HTTP/2 frame codec (RFC 7540 §4.1).
+
+9-byte header layout:
+  3 bytes  payload length  (big-endian, unsigned 24-bit)
+  1 byte   frame type
+  1 byte   flags
+  4 bytes  stream identifier (MSB reserved, always 0 on write)
+
+Payload follows immediately after the header.
+"""
+
+# ---- frame type constants ------------------------------------------------
+
+FRAME_DATA          = 0x0
+FRAME_HEADERS       = 0x1
+FRAME_PRIORITY      = 0x2
+FRAME_RST_STREAM    = 0x3
+FRAME_SETTINGS      = 0x4
+FRAME_PUSH_PROMISE  = 0x5
+FRAME_PING          = 0x6
+FRAME_GOAWAY        = 0x7
+FRAME_WINDOW_UPDATE = 0x8
+FRAME_CONTINUATION  = 0x9
+
+# ---- flag constants ------------------------------------------------------
+
+FLAG_END_STREAM  = 0x1
+FLAG_END_HEADERS = 0x4
+FLAG_PADDED      = 0x8
+FLAG_PRIORITY    = 0x20
+
+
+# ---- Frame class ---------------------------------------------------------
+
+class Frame:
+    type: int
+    flags: int
+    stream_id: int
+    payload: list[int]
+
+    def __init__(self, type: int, flags: int, stream_id: int, payload: list[int]) -> None:
+        self.type = type
+        self.flags = flags
+        self.stream_id = stream_id
+        self.payload = payload
+
+
+# ---- encode --------------------------------------------------------------
+
+def encode_frame(frame: Frame) -> list[int]:
+    """Encode one frame: 9-byte header followed by payload."""
+    n: int = len(frame.payload)
+    out: list[int] = []
+    # 24-bit payload length, big-endian
+    out.append((n >> 16) & 0xff)
+    out.append((n >> 8) & 0xff)
+    out.append(n & 0xff)
+    # type and flags
+    out.append(frame.type & 0xff)
+    out.append(frame.flags & 0xff)
+    # 32-bit stream id (MSB reserved = 0)
+    out.append((frame.stream_id >> 24) & 0x7f)
+    out.append((frame.stream_id >> 16) & 0xff)
+    out.append((frame.stream_id >> 8) & 0xff)
+    out.append(frame.stream_id & 0xff)
+    # payload
+    for b in frame.payload:
+        out.append(b)
+    return out
+
+
+# ---- decode --------------------------------------------------------------
+
+def decode_frame(data: list[int], offset: int) -> Frame:
+    """Parse one frame from data starting at byte offset.
+
+    Returns a Frame whose payload is a copy of the payload bytes.
+    Raises ValueError if data is too short.
+    """
+    if len(data) - offset < 9:
+        raise ValueError("http2: frame header truncated")
+    # 24-bit payload length
+    length: int = (data[offset] * 65536
+                   + data[offset + 1] * 256
+                   + data[offset + 2])
+    ftype: int = data[offset + 3]
+    flags: int = data[offset + 4]
+    # 32-bit stream id: mask off the reserved MSB
+    stream_id: int = ((data[offset + 5] & 0x7f) * 16777216
+                      + data[offset + 6] * 65536
+                      + data[offset + 7] * 256
+                      + data[offset + 8])
+    if len(data) - offset - 9 < length:
+        raise ValueError("http2: frame payload truncated")
+    payload: list[int] = []
+    i: int = offset + 9
+    end: int = i + length
+    while i < end:
+        payload.append(data[i])
+        i = i + 1
+    return Frame(ftype, flags, stream_id, payload)

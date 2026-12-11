@@ -1,0 +1,114 @@
+"""HTTP/2 SETTINGS frame payload codec (RFC 7540 §6.5).
+
+A SETTINGS payload is a list of (identifier, value) pairs; each pair is
+6 bytes: 2-byte identifier (big-endian) + 4-byte value (big-endian).
+
+The six well-known identifiers are encoded/decoded into a Settings object
+with named fields.  Unknown identifiers found in a received payload are
+silently ignored, matching RFC 7540 §6.5 semantics.
+"""
+
+# ---- identifier constants -----------------------------------------------
+
+_ID_HEADER_TABLE_SIZE      = 0x1
+_ID_ENABLE_PUSH            = 0x2
+_ID_MAX_CONCURRENT_STREAMS = 0x3
+_ID_INITIAL_WINDOW_SIZE    = 0x4
+_ID_MAX_FRAME_SIZE         = 0x5
+_ID_MAX_HEADER_LIST_SIZE   = 0x6
+
+_UNLIMITED: int = 0x7fffffff   # used as the "no limit" sentinel
+
+
+# ---- Settings class ------------------------------------------------------
+
+class Settings:
+    header_table_size: int
+    enable_push: int
+    max_concurrent_streams: int
+    initial_window_size: int
+    max_frame_size: int
+    max_header_list_size: int
+
+    def __init__(self) -> None:
+        self.header_table_size      = 4096
+        self.enable_push            = 1
+        self.max_concurrent_streams = _UNLIMITED
+        self.initial_window_size    = 65535
+        self.max_frame_size         = 16384
+        self.max_header_list_size   = _UNLIMITED
+
+
+# ---- helpers -------------------------------------------------------------
+
+def _push_u16be(out: list[int], v: int) -> None:
+    out.append((v >> 8) & 0xff)
+    out.append(v & 0xff)
+
+def _push_u32be(out: list[int], v: int) -> None:
+    out.append((v >> 24) & 0xff)
+    out.append((v >> 16) & 0xff)
+    out.append((v >> 8) & 0xff)
+    out.append(v & 0xff)
+
+def _read_u16be(data: list[int], pos: int) -> int:
+    return data[pos] * 256 + data[pos + 1]
+
+def _read_u32be(data: list[int], pos: int) -> int:
+    return (data[pos] * 16777216
+            + data[pos + 1] * 65536
+            + data[pos + 2] * 256
+            + data[pos + 3])
+
+
+# ---- encode --------------------------------------------------------------
+
+def encode_settings(s: Settings) -> list[int]:
+    """Encode a Settings object as a SETTINGS frame payload (6 bytes × 6 params)."""
+    out: list[int] = []
+    _push_u16be(out, _ID_HEADER_TABLE_SIZE)
+    _push_u32be(out, s.header_table_size)
+    _push_u16be(out, _ID_ENABLE_PUSH)
+    _push_u32be(out, s.enable_push)
+    _push_u16be(out, _ID_MAX_CONCURRENT_STREAMS)
+    _push_u32be(out, s.max_concurrent_streams)
+    _push_u16be(out, _ID_INITIAL_WINDOW_SIZE)
+    _push_u32be(out, s.initial_window_size)
+    _push_u16be(out, _ID_MAX_FRAME_SIZE)
+    _push_u32be(out, s.max_frame_size)
+    _push_u16be(out, _ID_MAX_HEADER_LIST_SIZE)
+    _push_u32be(out, s.max_header_list_size)
+    return out
+
+
+# ---- decode --------------------------------------------------------------
+
+def decode_settings(data: list[int]) -> Settings:
+    """Decode a SETTINGS frame payload into a Settings object.
+
+    Starts with default values; each recognised identifier overwrites the
+    corresponding field.  Raises ValueError if the payload length is not a
+    multiple of 6.
+    """
+    if len(data) % 6 != 0:
+        raise ValueError("http2: settings payload length not a multiple of 6")
+    s: Settings = Settings()
+    pos: int = 0
+    while pos < len(data):
+        ident: int = _read_u16be(data, pos)
+        value: int = _read_u32be(data, pos + 2)
+        pos = pos + 6
+        if ident == _ID_HEADER_TABLE_SIZE:
+            s.header_table_size = value
+        elif ident == _ID_ENABLE_PUSH:
+            s.enable_push = value
+        elif ident == _ID_MAX_CONCURRENT_STREAMS:
+            s.max_concurrent_streams = value
+        elif ident == _ID_INITIAL_WINDOW_SIZE:
+            s.initial_window_size = value
+        elif ident == _ID_MAX_FRAME_SIZE:
+            s.max_frame_size = value
+        elif ident == _ID_MAX_HEADER_LIST_SIZE:
+            s.max_header_list_size = value
+        # else: unknown identifier — silently ignored
+    return s

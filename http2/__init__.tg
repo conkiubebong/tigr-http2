@@ -1,0 +1,36 @@
+"""HTTP/2 frame codec and HPACK header compression (sans-IO).
+
+Public API:
+
+  Frame types:  FRAME_DATA, FRAME_HEADERS, FRAME_PRIORITY, FRAME_RST_STREAM,
+                FRAME_SETTINGS, FRAME_PUSH_PROMISE, FRAME_PING, FRAME_GOAWAY,
+                FRAME_WINDOW_UPDATE, FRAME_CONTINUATION
+
+  Flag constants: FLAG_END_STREAM, FLAG_END_HEADERS, FLAG_PADDED, FLAG_PRIORITY
+
+  Frame encode/decode:
+    class Frame
+    def encode_frame(frame: Frame) -> list[int]
+    def decode_frame(data: list[int], offset: int) -> Frame
+
+  HPACK:
+    class HpackEncoder
+    class HpackDecoder
+
+  Settings:
+    class Settings
+    def encode_settings(s: Settings) -> list[int]
+    def decode_settings(data: list[int]) -> Settings
+"""
+
+from ._frame import (
+    FRAME_DATA, FRAME_HEADERS, FRAME_PRIORITY, FRAME_RST_STREAM,
+    FRAME_SETTINGS, FRAME_PUSH_PROMISE, FRAME_PING, FRAME_GOAWAY,
+    FRAME_WINDOW_UPDATE, FRAME_CONTINUATION,
+    FLAG_END_STREAM, FLAG_END_HEADERS, FLAG_PADDED, FLAG_PRIORITY,
+    Frame, encode_frame, decode_frame,
+)
+
+from ._hpack import HpackEncoder, HpackDecoder
+
+from ._settings import Settings, encode_settings, decode_settings
