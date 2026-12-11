@@ -5,11 +5,16 @@
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-http2/releases/download/v0.1.0/tigr-http2-v0.1.0.zip",
-      "sha256": "ea3383390ce3599dd801f77ca733695b725ad633e1f0f8fd31b928828961b26e"
+      "sha256": "ea3383390ce3599dd801f77ca733695b725ad633e1f0f8fd31b928828961b26e",
+      "date": "2026-12-12",
+      "dependencies": {}
     }
   },
   "imports": [
     "http2"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
