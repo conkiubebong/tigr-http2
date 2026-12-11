@@ -1,8 +1,13 @@
 {
   "name": "tigr-http2",
   "description": "HTTP/2 and HPACK: frame codec, header compression, streams and flow control (sans-IO).",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr-http2/releases/download/v0.1.0/tigr-http2-v0.1.0.zip",
+      "sha256": "ea3383390ce3599dd801f77ca733695b725ad633e1f0f8fd31b928828961b26e"
+    }
+  },
   "imports": [
     "http2"
   ],
