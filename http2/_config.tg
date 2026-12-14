@@ -1,0 +1,99 @@
+"""What a client connection puts on the wire, and the limits it enforces.
+
+The presets reproduce the HTTP/2 (Akamai) fingerprints of the browser targets
+of curl-impersonate, including its HPACK choices.
+"""
+
+from ._hpack import HpackPolicy, HUFFMAN_SHORTER
+
+SETTINGS_HEADER_TABLE_SIZE: int = 1
+SETTINGS_ENABLE_PUSH: int = 2
+SETTINGS_MAX_CONCURRENT_STREAMS: int = 3
+SETTINGS_INITIAL_WINDOW_SIZE: int = 4
+SETTINGS_MAX_FRAME_SIZE: int = 5
+SETTINGS_MAX_HEADER_LIST_SIZE: int = 6
+
+
+class H2Config:
+    # ---- wire shape (the fingerprint) ----
+    settings: list[list[int]]         # [identifier, value], in the order sent
+    window_increment: int             # connection WINDOW_UPDATE after SETTINGS, 0 = none
+    priority_frames: list[list[int]]  # [stream, depends on, weight 1..256, exclusive 0/1]
+    headers_priority: list[int]       # [] or [depends on, weight 1..256, exclusive 0/1]
+    pseudo_order: str                 # m :method, a :authority, s :scheme, p :path
+    first_stream_id: int
+    hpack: HpackPolicy
+    split_cookies: bool               # send one "cookie" field per cookie pair
+
+    # ---- limits against the peer ----
+    max_header_list_size: int         # used when `settings` has no identifier 6
+    max_header_block: int             # compressed bytes of one HEADERS + CONTINUATION
+    max_continuations: int
+    max_body_size: int                # per response
+    max_idle_frames: int              # control frames in a row without progress
+    max_informational: int            # 1xx responses per stream
+
+    def __init__(self) -> None:
+        self.settings = [[2, 0], [4, 4194304], [6, 262144]]
+        self.window_increment = 16711681
+        self.priority_frames = []
+        self.headers_priority = []
+        self.pseudo_order = "masp"
+        self.first_stream_id = 1
+        self.hpack = browser_hpack()
+        self.split_cookies = False
+        self.max_header_list_size = 262144
+        self.max_header_block = 262144
+        self.max_continuations = 64
+        self.max_body_size = 67108864
+        self.max_idle_frames = 10000
+        self.max_informational = 16
+
+    def setting(self, identifier: int, fallback: int) -> int:
+        """The value this configuration sends for `identifier`."""
+        value: int = fallback
+        for pair in self.settings:
+            if pair[0] == identifier:
+                value = pair[1]
+        return value
+
+
+def browser_hpack() -> HpackPolicy:
+    """nghttp2's choices, which curl-impersonate sends for every target."""
+    p: HpackPolicy = HpackPolicy()
+    p.huffman = HUFFMAN_SHORTER
+    p.no_index = [":path", "age", "content-length", "etag", "if-modified-since",
+                  "if-none-match", "location", "set-cookie"]
+    p.never_index = ["authorization"]
+    p.cookie_never_below = 20
+    p.skip_large = True
+    return p
+
+
+def chrome_config() -> H2Config:
+    """1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"""
+    c: H2Config = H2Config()
+    c.settings = [[1, 65536], [2, 0], [4, 6291456], [6, 262144]]
+    c.window_increment = 15663105
+    c.headers_priority = [0, 256, 1]
+    c.pseudo_order = "masp"
+    return c
+
+
+def firefox_config() -> H2Config:
+    """1:65536;2:0;4:131072;5:16384|12517377|0|m,p,a,s"""
+    c: H2Config = H2Config()
+    c.settings = [[1, 65536], [2, 0], [4, 131072], [5, 16384]]
+    c.window_increment = 12517377
+    c.headers_priority = [0, 42, 0]
+    c.pseudo_order = "mpas"
+    return c
+
+
+def safari_config() -> H2Config:
+    """2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p"""
+    c: H2Config = H2Config()
+    c.settings = [[2, 0], [3, 100], [4, 2097152], [9, 1]]
+    c.window_increment = 10420225
+    c.pseudo_order = "msap"
+    return c

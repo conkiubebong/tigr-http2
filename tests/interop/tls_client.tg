@@ -1,0 +1,94 @@
+"""The client over TLS (tigr_tls).
+
+    tls_client.tg -- local 127.0.0.1:8793          the checks of client.tg, unverified
+    tls_client.tg -- get HOST:PORT PATH [PROFILE]  one request to a public server,
+                                                    verified against the system roots
+
+Needs tigr_http2, tigr_net, tigr_tls and its dependencies on the path, and
+`win32.random` / `win32.clock` (tigr_win32) for the TLS seed and clock.
+"""
+
+import sys
+
+from tls import ClientConfig
+from win32.random import random_bytes
+from win32.clock import unix_millis
+from http2 import H2Client, H2Response, H2Config, chrome_config, firefox_config, safari_config
+from http2.secure import h2_tls_connect
+from checks import run_checks
+
+
+def _tls_config(name: str, verify: bool) -> ClientConfig:
+    cfg: ClientConfig = ClientConfig(name)
+    cfg.seed = random_bytes(48)
+    cfg.now_ms = unix_millis()
+    cfg.insecure_skip_verify = not verify
+    return cfg
+
+
+def _profile(name: str) -> H2Config:
+    if name == "firefox":
+        return firefox_config()
+    if name == "safari":
+        return safari_config()
+    if name == "default":
+        return H2Config()
+    return chrome_config()
+
+
+def _local(addr: str) -> int:
+    cfg: ClientConfig = _tls_config("localhost", False)
+    wire: H2Config = chrome_config()
+    client: H2Client = h2_tls_connect(addr, cfg, wire, 10000)
+    return run_checks("tls", client, "https", addr)
+
+
+def _get(addr: str, path: str, profile: str) -> int:
+    parts: list[str] = addr.split(":")
+    host: str = parts[0]
+    cfg: ClientConfig = _tls_config(host, True)
+    wire: H2Config = _profile(profile)
+    client: H2Client = h2_tls_connect(addr, cfg, wire, 15000)
+    if client.error() != "":
+        print("FAIL " + client.error())
+        return 1
+    headers: list[list[str]] = [["user-agent", "tigr-http2-test"], ["accept", "*/*"]]
+    empty: list[u8] = []
+    r: H2Response = client.request("GET", "https", host, path, headers, empty, 30000)
+    print("status " + str(r.status) + " error '" + r.error + "' headers " + str(len(r.headers)) + " body " + str(len(r.body)))
+    for h in r.headers:
+        print("  " + h[0] + ": " + h[1])
+    text: str = ""
+    for b in r.body:
+        text = text + chr(int(b))
+    at: int = text.find("akamai_fingerprint\"")
+    if at >= 0:
+        print(text[at:at + 120])
+    else:
+        print(text[:200])
+    if client.usable():
+        r = client.request("GET", "https", host, path, headers, empty, 30000)
+        print("second request: status " + str(r.status) + " error '" + r.error + "'")
+        print("ping " + str(client.ping(10000)))
+    else:
+        print("the server sent GOAWAY: no second request")
+    client.close()
+    # a server may refuse the second request with GOAWAY: it says so as retryable
+    if r.ok() or r.retryable:
+        return 0
+    return 1
+
+
+def main() -> None:
+    mode: str = sys.argv[1]
+    failures: int = 0
+    if mode == "local":
+        failures = _local(sys.argv[2])
+    else:
+        profile: str = "chrome"
+        if len(sys.argv) > 4:
+            profile = sys.argv[4]
+        failures = _get(sys.argv[2], sys.argv[3], profile)
+    assert failures == 0
+
+main()

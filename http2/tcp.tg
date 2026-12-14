@@ -1,0 +1,42 @@
+"""HTTP/2 over plain TCP with prior knowledge ("h2c"), over tigr_net.
+
+    from http2.tcp import h2_tcp_connect
+    client = h2_tcp_connect("127.0.0.1:8080", H2Config(), 5000)
+    if client.error() == "":
+        r = client.request("GET", "http", "127.0.0.1:8080", "/", [], [], 5000)
+
+Needs the tigr_net module.
+"""
+
+from tigr_net import Conn, dial, err_name, NET_E_TIMEOUT
+from http2 import H2Config, H2Client, Transport
+
+
+class TcpTransport(Transport):
+    def __init__(self, conn: Conn) -> None:
+        self.conn: Conn = conn
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        return self.conn.read(buf, off, n)
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        return self.conn.write(buf, off, n)
+
+    def set_deadline(self, timeout_ms: int) -> None:
+        self.conn.set_deadline(timeout_ms)
+
+    def timed_out(self, code: int) -> bool:
+        return code == -NET_E_TIMEOUT
+
+    def close(self) -> int:
+        return self.conn.close()
+
+
+def h2_tcp_connect(addr: str, config: H2Config, timeout_ms: int) -> H2Client:
+    """Connect to "host:port".  A failure is in `error()` of the result."""
+    conn: Conn = dial(addr, timeout_ms)
+    err: int = conn.err
+    client: H2Client = H2Client(TcpTransport(conn), config)
+    if err < 0:
+        client.conn.error = "connect " + addr + ": " + err_name(err)
+    return client

@@ -1,4 +1,4 @@
-"""HTTP/2 frame codec and HPACK header compression (sans-IO).
+"""HTTP/2: frame codec, HPACK, SETTINGS and a client.
 
 Public API:
 
@@ -21,6 +21,18 @@ Public API:
     class Settings
     def encode_settings(s: Settings) -> list[int]
     def decode_settings(data: list[int]) -> Settings
+    def encode_setting_pairs(pairs: list[list[int]]) -> list[int]
+
+  Client:
+    class H2Connection            (no I/O: feed bytes, take bytes)
+    class H2Client, Transport     (blocking, over any byte stream)
+    class H2Response
+    class H2Config; chrome_config(), firefox_config(), safari_config()
+    class HpackPolicy; HUFFMAN_NEVER, HUFFMAN_SHORTER, HUFFMAN_ALWAYS
+    H2_* error codes, h2_error_name(code)
+
+Adapters for real sockets are separate imports, so that this one needs no other
+module: `http2.tcp` (tigr_net) and `http2.secure` (tigr_tls).
 """
 
 from ._frame import (
@@ -31,6 +43,22 @@ from ._frame import (
     Frame, encode_frame, decode_frame,
 )
 
-from ._hpack import HpackEncoder, HpackDecoder
+from ._hpack import HpackEncoder, HpackDecoder, HpackPolicy, HUFFMAN_NEVER, HUFFMAN_SHORTER, HUFFMAN_ALWAYS
 
-from ._settings import Settings, encode_settings, decode_settings
+from ._settings import Settings, encode_settings, decode_settings, encode_setting_pairs
+
+from ._config import (
+    H2Config, browser_hpack, chrome_config, firefox_config, safari_config,
+    SETTINGS_HEADER_TABLE_SIZE, SETTINGS_ENABLE_PUSH, SETTINGS_MAX_CONCURRENT_STREAMS,
+    SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_FRAME_SIZE, SETTINGS_MAX_HEADER_LIST_SIZE,
+)
+
+from ._conn import (
+    H2Connection, H2Response, h2_error_name,
+    H2_NO_ERROR, H2_PROTOCOL_ERROR, H2_INTERNAL_ERROR, H2_FLOW_CONTROL_ERROR,
+    H2_SETTINGS_TIMEOUT, H2_STREAM_CLOSED, H2_FRAME_SIZE_ERROR, H2_REFUSED_STREAM,
+    H2_CANCEL, H2_COMPRESSION_ERROR, H2_CONNECT_ERROR, H2_ENHANCE_YOUR_CALM,
+    H2_INADEQUATE_SECURITY, H2_HTTP_1_1_REQUIRED,
+)
+
+from ._client import H2Client, Transport

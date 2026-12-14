@@ -1,0 +1,32 @@
+"""The client against tests/interop/main.go, over TCP or TLS.
+
+    go run . 127.0.0.1:8792 127.0.0.1:8793
+    daomai run --path <repo> --path <tigr_net> client.tg -- tcp 127.0.0.1:8792
+
+tls_client.tg does the same over TLS.
+"""
+
+import sys
+
+from http2 import H2Client, H2Response, H2Config, chrome_config, firefox_config, safari_config
+from http2.tcp import h2_tcp_connect
+from checks import run_checks
+
+
+def main() -> None:
+    addr: str = sys.argv[1]
+    failures: int = 0
+    names: list[str] = ["default", "chrome", "firefox", "safari"]
+    for name in names:
+        cfg: H2Config = H2Config()
+        if name == "chrome":
+            cfg = chrome_config()
+        elif name == "firefox":
+            cfg = firefox_config()
+        elif name == "safari":
+            cfg = safari_config()
+        client: H2Client = h2_tcp_connect(addr, cfg, 5000)
+        failures = failures + run_checks(name, client, "http", addr)
+    assert failures == 0
+
+main()

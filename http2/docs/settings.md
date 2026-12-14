@@ -6,7 +6,10 @@ A SETTINGS payload is a sequence of 6-byte entries: a 2-byte identifier and a 4-
 Settings()
 encode_settings(s: Settings) -> list[int]
 decode_settings(data: list[int]) -> Settings
+encode_setting_pairs(pairs: list[list[int]]) -> list[int]
 ```
+
+`encode_setting_pairs` writes only the `[identifier, value]` pairs you give, in order. The [client](client.md) uses it.
 
 | Field | Identifier | Default |
 |---|---|---|

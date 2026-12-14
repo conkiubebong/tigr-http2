@@ -1,0 +1,561 @@
+"""Client tests without a network: the server side is built frame by frame.
+
+Run (no --strict: the test passes temporaries around; the library itself is
+checked by the --strict run of test_http2.tg):
+  daomai run --path . tests/test_h2client.tg
+"""
+
+from http2 import (
+    FRAME_DATA, FRAME_HEADERS, FRAME_PRIORITY, FRAME_RST_STREAM, FRAME_SETTINGS,
+    FRAME_PUSH_PROMISE, FRAME_PING, FRAME_GOAWAY, FRAME_WINDOW_UPDATE, FRAME_CONTINUATION,
+    FLAG_END_STREAM, FLAG_END_HEADERS, FLAG_PADDED, FLAG_PRIORITY,
+    Frame, encode_frame, decode_frame, HpackEncoder, HpackDecoder, HpackPolicy,
+    HUFFMAN_ALWAYS, HUFFMAN_SHORTER, encode_setting_pairs,
+    H2Config, H2Connection, H2Response, H2Client, Transport,
+    chrome_config, firefox_config, safari_config,
+    H2_PROTOCOL_ERROR, H2_FLOW_CONTROL_ERROR, H2_FRAME_SIZE_ERROR, H2_COMPRESSION_ERROR,
+    H2_ENHANCE_YOUR_CALM, H2_STREAM_CLOSED, H2_CANCEL,
+)
+
+
+class Tally:
+    checks: int
+    failures: int
+
+    def __init__(self) -> None:
+        self.checks = 0
+        self.failures = 0
+
+
+def check(t: Tally, name: str, cond: bool) -> None:
+    t.checks = t.checks + 1
+    if not cond:
+        t.failures = t.failures + 1
+        print("FAIL " + name)
+
+
+def eq_int(t: Tally, name: str, got: int, want: int) -> None:
+    if got != want:
+        print("  got " + str(got) + " want " + str(want))
+    check(t, name, got == want)
+
+
+def eq_str(t: Tally, name: str, got: str, want: str) -> None:
+    if got != want:
+        print("  got  " + got)
+        print("  want " + want)
+    check(t, name, got == want)
+
+
+def u32(v: int) -> list[int]:
+    return [(v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]
+
+
+def frame(ftype: int, flags: int, sid: int, payload: list[int]) -> list[int]:
+    copy: list[int] = []
+    copy.extend(payload)
+    return encode_frame(Frame(ftype, flags, sid, copy))
+
+
+def frames_of(data: list[int], offset: int) -> list[Frame]:
+    out: list[Frame] = []
+    pos: int = offset
+    while pos < len(data):
+        f: Frame = decode_frame(data, pos)
+        pos = pos + 9 + len(f.payload)
+        out.append(f)
+    return out
+
+
+def types_of(data: list[int]) -> str:
+    s: str = ""
+    for f in frames_of(data, 0):
+        s = s + str(f.type) + " "
+    return s
+
+
+def rst_code(data: list[int]) -> int:
+    for f in frames_of(data, 0):
+        if f.type == FRAME_RST_STREAM:
+            return f.payload[3]
+    return -1
+
+
+def goaway_code(data: list[int]) -> int:
+    for f in frames_of(data, 0):
+        if f.type == FRAME_GOAWAY:
+            return f.payload[7]
+    return -1
+
+
+class Peer:
+    """The server's half: its HPACK encoder and decoder."""
+
+    def __init__(self) -> None:
+        self.enc: HpackEncoder = HpackEncoder()
+        self.dec: HpackDecoder = HpackDecoder(65536)
+
+
+def headers_frame(p: Peer, sid: int, fields: list[list[str]], flags: int) -> list[int]:
+    return frame(FRAME_HEADERS, flags, sid, p.enc.encode(fields))
+
+
+def settings_frame(pairs: list[list[int]]) -> list[int]:
+    return frame(FRAME_SETTINGS, 0, 0, encode_setting_pairs(pairs))
+
+
+def new_conn(cfg: H2Config) -> H2Connection:
+    """A connection past both SETTINGS, with its output drained."""
+    c: H2Connection = H2Connection(cfg)
+    c.feed(settings_frame([]))
+    c.feed(frame(FRAME_SETTINGS, 1, 0, []))
+    c.take_output()
+    return c
+
+
+def get(c: H2Connection) -> int:
+    return c.send_request("GET", "https", "example.com", "/", [], [])
+
+
+def bytes_of(n: int) -> list[u8]:
+    out: list[u8] = []
+    for i in range(n):
+        out.append(u8(i % 251))
+    return out
+
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(0)
+    return out
+
+
+# ---- HPACK ---------------------------------------------------------------
+
+def decodes(data: list[int]) -> bool:
+    d: HpackDecoder = HpackDecoder()
+    try:
+        d.decode(data)
+    except ValueError:
+        return False
+    return True
+
+
+def test_huffman(t: Tally) -> None:
+    # RFC 7541 C.4.1
+    p: HpackPolicy = HpackPolicy()
+    p.huffman = HUFFMAN_SHORTER
+    e: HpackEncoder = HpackEncoder()
+    e.set_policy(p)
+    got: list[int] = e.encode([[":method", "GET"], [":scheme", "http"], [":path", "/"], [":authority", "www.example.com"]])
+    want: list[int] = [0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
+    check(t, "RFC C.4.1 bytes", got == want)
+    # every byte value, both directions
+    a: HpackPolicy = HpackPolicy()
+    a.huffman = HUFFMAN_ALWAYS
+    e2: HpackEncoder = HpackEncoder()
+    e2.set_policy(a)
+    all: str = ""
+    for i in range(256):
+        all = all + chr(i)
+    d: HpackDecoder = HpackDecoder()
+    out: list[list[str]] = d.decode(e2.encode([["x-all", all], ["x-empty", ""]]))
+    check(t, "all bytes round trip", out[0][1] == all)
+    # codes outside ASCII, as golang.org/x/net/http2/hpack writes them
+    e3: HpackEncoder = HpackEncoder()
+    e3.set_policy(a)
+    high: list[int] = e3.encode([["x", chr(9) + chr(127) + chr(202)]])
+    want_high: list[int] = [0x40, 0x81, 0xf3, 0x8a, 0xff, 0xff, 0xea, 0xff, 0xff, 0xff, 0xcf, 0xff, 0xff, 0x93]
+    check(t, "bytes outside ASCII", high == want_high)
+    back: list[list[str]] = HpackDecoder().decode(want_high)
+    check(t, "decoded outside ASCII", back[0][1] == chr(9) + chr(127) + chr(202))
+    eq_str(t, "empty value", out[1][1], "")
+    check(t, "EOS in a string refused", not decodes([0x41, 0x84, 0xff, 0xff, 0xff, 0xff]))
+    check(t, "padding of zeros refused", not decodes([0x41, 0x81, 0x00]))
+    check(t, "8 bits of padding refused", not decodes([0x41, 0x82, 0x1f, 0xff]))
+    check(t, "valid padding accepted", decodes([0x41, 0x81, 0x1f]))
+    limited: HpackDecoder = HpackDecoder()
+    limited.set_max_list_size(100)
+    bomb: list[int] = [0x40, 0x01, 0x61, 0x01, 0x62, 0xbe, 0xbe, 0xbe]
+    refused: bool = False
+    try:
+        limited.decode(bomb)
+    except ValueError:
+        refused = True
+    check(t, "header list limit", refused)
+
+
+def test_hpack_policy(t: Tally) -> None:
+    c: H2Connection = new_conn(chrome_config())
+    c.send_request("GET", "https", "example.com", "/p", [["authorization", "x"], ["cookie", "a=1"]], [])
+    block: list[int] = frames_of(c.take_output(), 0)[0].payload[5:]
+    check(t, "path without indexing", 0x04 in block)
+    check(t, "authorization and short cookie never indexed", 0x1f in block)
+    c.send_request("GET", "https", "example.com", "/p", [["authorization", "x"], ["cookie", "a=1"]], [])
+    again: list[int] = frames_of(c.take_output(), 0)[0].payload[5:]
+    check(t, "second block shorter", len(again) < len(block))
+    check(t, "secrets still literal", 0x1f in again)
+    # a smaller HEADER_TABLE_SIZE from the peer is announced
+    c.feed(settings_frame([[1, 0]]))
+    c.take_output()
+    get(c)
+    after: list[int] = frames_of(c.take_output(), 0)[0].payload[5:]
+    eq_int(t, "table size update", after[0], 0x20)
+
+
+# ---- fingerprints --------------------------------------------------------
+
+def preface_shape(t: Tally, name: str, cfg: H2Config, settings: list[list[int]], increment: int,
+                  order: str, priority: list[int]) -> None:
+    c: H2Connection = H2Connection(cfg)
+    out: list[int] = c.take_output()
+    eq_int(t, name + " preface", out[0], ord("P"))
+    fr: list[Frame] = frames_of(out, 24)
+    check(t, name + " settings", fr[0].type == FRAME_SETTINGS and fr[0].payload == encode_setting_pairs(settings))
+    check(t, name + " window update", fr[1].type == FRAME_WINDOW_UPDATE and fr[1].payload == u32(increment))
+    c.feed(settings_frame([]))
+    c.take_output()
+    c.send_request("GET", "https", "example.com", "/x", [["b", "1"], ["a", "2"]], [])
+    h: Frame = frames_of(c.take_output(), 0)[0]
+    skip: int = 0
+    if len(priority) > 0:
+        check(t, name + " priority flag", (h.flags & FLAG_PRIORITY) != 0)
+        check(t, name + " priority fields", h.payload[0:5] == priority)
+        skip = 5
+    else:
+        check(t, name + " no priority", (h.flags & FLAG_PRIORITY) == 0)
+    d: HpackDecoder = HpackDecoder(65536)
+    fields: list[list[str]] = d.decode(h.payload[skip:])
+    got: str = ""
+    for f in fields:
+        if f[0] == ":method":
+            got = got + "m"
+        elif f[0] == ":authority":
+            got = got + "a"
+        elif f[0] == ":scheme":
+            got = got + "s"
+        elif f[0] == ":path":
+            got = got + "p"
+        else:
+            got = got + f[0]
+    eq_str(t, name + " order", got, order + "ba")
+
+
+def test_fingerprints(t: Tally) -> None:
+    preface_shape(t, "chrome", chrome_config(), [[1, 65536], [2, 0], [4, 6291456], [6, 262144]], 15663105, "masp", [0x80, 0, 0, 0, 255])
+    preface_shape(t, "firefox", firefox_config(), [[1, 65536], [2, 0], [4, 131072], [5, 16384]], 12517377, "mpas", [0, 0, 0, 0, 41])
+    preface_shape(t, "safari", safari_config(), [[2, 0], [3, 100], [4, 2097152], [9, 1]], 10420225, "msap", [])
+    # PRIORITY frames and a later first stream, as older Firefox sent
+    cfg: H2Config = firefox_config()
+    cfg.priority_frames = [[3, 0, 201, 0], [5, 0, 101, 0]]
+    cfg.first_stream_id = 15
+    cfg.split_cookies = True
+    c: H2Connection = H2Connection(cfg)
+    fr: list[Frame] = frames_of(c.take_output(), 24)
+    check(t, "priority frame", fr[2].type == FRAME_PRIORITY and fr[2].stream_id == 3 and fr[2].payload == [0, 0, 0, 0, 200])
+    c.feed(settings_frame([]))
+    c.take_output()
+    eq_int(t, "first stream id", c.send_request("GET", "https", "h", "/", [["cookie", "a=1; b=2"], ["Host", "other"]], []), 15)
+    d: HpackDecoder = HpackDecoder(65536)
+    fields: list[list[str]] = d.decode(frames_of(c.take_output(), 0)[0].payload[5:])
+    eq_int(t, "cookie crumbs", len(fields), 6)
+    eq_str(t, "host becomes authority", fields[2][1], "other")
+
+
+# ---- responses -----------------------------------------------------------
+
+def test_response(t: Tally) -> None:
+    p: Peer = Peer()
+    c: H2Connection = new_conn(H2Config())
+    sid: int = get(c)
+    c.take_output()
+    wire: list[int] = headers_frame(p, sid, [[":status", "103"], ["link", "</a>"]], FLAG_END_HEADERS)
+    # the final headers split over HEADERS (padded) and CONTINUATION
+    block: list[int] = p.enc.encode([[":status", "200"], ["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-length", "5"]])
+    padded: list[int] = [3]
+    padded.extend(block[0:4])
+    padded.extend([0, 0, 0])
+    wire.extend(frame(FRAME_HEADERS, FLAG_PADDED, sid, padded))
+    wire.extend(frame(FRAME_CONTINUATION, FLAG_END_HEADERS, sid, block[4:]))
+    wire.extend(frame(FRAME_DATA, FLAG_PADDED, sid, [2, 104, 101, 108, 0, 0]))
+    wire.extend(frame(FRAME_DATA, 0, sid, [108, 111]))
+    wire.extend(headers_frame(p, sid, [["grpc-status", "0"]], FLAG_END_HEADERS | FLAG_END_STREAM))
+    # one byte at a time
+    for b in wire:
+        c.feed([b])
+    check(t, "stream closed", not c.is_open(sid))
+    r: H2Response = c.take_response(sid)
+    check(t, "ok", r.ok())
+    eq_int(t, "status", r.status, 200)
+    eq_int(t, "informational", r.informational[0], 103)
+    eq_int(t, "headers", len(r.headers), 3)
+    eq_str(t, "second cookie", r.headers[1][1], "b=2")
+    eq_str(t, "trailer", r.trailers[0][0], "grpc-status")
+    eq_int(t, "body length", len(r.body), 5)
+    eq_int(t, "body last", int(r.body[4]), 111)
+
+
+def test_upload_flow(t: Tally) -> None:
+    c: H2Connection = new_conn(H2Config())
+    sid: int = c.send_request("POST", "https", "h", "/", [], bytes_of(100000))
+    sent: int = 0
+    for f in frames_of(c.take_output(), 0):
+        if f.type == FRAME_DATA:
+            sent = sent + len(f.payload)
+    eq_int(t, "stops at the window", sent, 65535)
+    c.feed(frame(FRAME_WINDOW_UPDATE, 0, sid, u32(100000)))
+    eq_int(t, "connection window still shut", len(c.take_output()), 0)
+    c.feed(frame(FRAME_WINDOW_UPDATE, 0, 0, u32(100000)))
+    last: int = 0
+    for f in frames_of(c.take_output(), 0):
+        sent = sent + len(f.payload)
+        last = f.flags
+    eq_int(t, "whole body", sent, 100000)
+    eq_int(t, "end stream", last, FLAG_END_STREAM)
+    # a smaller initial window makes the stream window negative
+    c2: H2Connection = new_conn(H2Config())
+    s2: int = c2.send_request("POST", "https", "h", "/", [], bytes_of(70000))
+    c2.take_output()
+    c2.feed(settings_frame([[4, 10]]))
+    c2.feed(frame(FRAME_WINDOW_UPDATE, 0, 0, u32(100000)))
+    c2.feed(frame(FRAME_WINDOW_UPDATE, 0, s2, u32(100)))
+    eq_str(t, "negative window sends nothing", types_of(c2.take_output()), str(FRAME_SETTINGS) + " ")
+
+
+def test_download_flow(t: Tally) -> None:
+    p: Peer = Peer()
+    cfg: H2Config = H2Config()
+    cfg.settings = [[2, 0], [4, 20000]]
+    cfg.window_increment = 0
+    c: H2Connection = new_conn(cfg)
+    sid: int = get(c)
+    c.take_output()
+    c.feed(headers_frame(p, sid, [[":status", "200"]], FLAG_END_HEADERS))
+    c.feed(frame(FRAME_DATA, 0, sid, zeros(10000)))
+    eq_str(t, "stream window reopened", types_of(c.take_output()), str(FRAME_WINDOW_UPDATE) + " ")
+    eq_int(t, "body taken", len(c.take_body(sid)), 10000)
+    for i in range(3):
+        c.feed(frame(FRAME_DATA, 0, sid, zeros(10000)))
+    check(t, "no error while updated", c.error == "" and c.is_open(sid))
+    c.take_output()
+    c.feed(frame(FRAME_DATA, 0, sid, zeros(16384)))
+    c.feed(frame(FRAME_DATA, 0, sid, zeros(16384)))
+    c.take_output()
+    eq_int(t, "one window per stream", c.take_response(sid).error_code, H2_CANCEL)
+
+    small: H2Config = H2Config()
+    small.settings = [[2, 0], [4, 10000]]
+    over: H2Connection = new_conn(small)
+    s: int = get(over)
+    over.take_output()
+    over.feed(headers_frame(Peer(), s, [[":status", "200"]], FLAG_END_HEADERS))
+    over.feed(frame(FRAME_DATA, 0, s, zeros(10001)))
+    eq_int(t, "stream window exceeded", rst_code(over.take_output()), H2_FLOW_CONTROL_ERROR)
+
+
+def stream_error(t: Tally, name: str, fields: list[list[str]], data: int, code: int) -> None:
+    p: Peer = Peer()
+    c: H2Connection = new_conn(H2Config())
+    sid: int = get(c)
+    c.take_output()
+    if len(fields) > 0:
+        c.feed(headers_frame(p, sid, fields, FLAG_END_HEADERS))
+    if data >= 0:
+        c.feed(frame(FRAME_DATA, FLAG_END_STREAM, sid, zeros(data)))
+    eq_int(t, name, rst_code(c.take_output()), code)
+    r: H2Response = c.take_response(sid)
+    check(t, name + " reported", r.error != "" and not r.ok())
+    check(t, name + " connection survives", c.error == "")
+
+
+def test_stream_errors(t: Tally) -> None:
+    stream_error(t, "no status", [["server", "x"]], -1, H2_PROTOCOL_ERROR)
+    stream_error(t, "bad status", [[":status", "2x0"]], -1, H2_PROTOCOL_ERROR)
+    stream_error(t, "upper case name", [[":status", "200"], ["Server", "x"]], -1, H2_PROTOCOL_ERROR)
+    stream_error(t, "connection header", [[":status", "200"], ["connection", "close"]], -1, H2_PROTOCOL_ERROR)
+    stream_error(t, "CRLF in value", [[":status", "200"], ["a", "1\r\nb: 2"]], -1, H2_PROTOCOL_ERROR)
+    stream_error(t, "short body", [[":status", "200"], ["content-length", "9"]], 3, H2_PROTOCOL_ERROR)
+    stream_error(t, "data before headers", [], 3, H2_PROTOCOL_ERROR)
+    cfg: H2Config = H2Config()
+    cfg.max_body_size = 10
+    c: H2Connection = new_conn(cfg)
+    sid: int = get(c)
+    c.take_output()
+    c.feed(headers_frame(Peer(), sid, [[":status", "200"]], FLAG_END_HEADERS))
+    c.feed(frame(FRAME_DATA, 0, sid, zeros(11)))
+    eq_int(t, "body limit", rst_code(c.take_output()), H2_CANCEL)
+    # the server resets
+    c2: H2Connection = new_conn(H2Config())
+    s2: int = get(c2)
+    c2.feed(frame(FRAME_RST_STREAM, 0, s2, u32(7)))
+    r: H2Response = c2.take_response(s2)
+    check(t, "refused stream is retryable", r.retryable and r.error_code == 7)
+
+
+def fatal(t: Tally, name: str, wire: list[int], code: int) -> None:
+    c: H2Connection = new_conn(H2Config())
+    sid: int = get(c)
+    c.take_output()
+    c.feed(wire)
+    eq_int(t, name, goaway_code(c.take_output()), code)
+    r: H2Response = c.take_response(sid)
+    check(t, name + " reported", c.error != "" and r.error != "")
+
+
+def test_connection_errors(t: Tally) -> None:
+    fatal(t, "frame too large", [0, 0x40, 0x01, 0, 0, 0, 0, 0, 1], H2_FRAME_SIZE_ERROR)
+    fatal(t, "data on stream 0", frame(FRAME_DATA, 0, 0, [1]), H2_PROTOCOL_ERROR)
+    fatal(t, "data on idle stream", frame(FRAME_DATA, 0, 5, [1]), H2_PROTOCOL_ERROR)
+    fatal(t, "headers on even stream", frame(FRAME_HEADERS, FLAG_END_HEADERS, 2, [0x88]), H2_PROTOCOL_ERROR)
+    fatal(t, "bad padding", frame(FRAME_DATA, FLAG_PADDED, 1, [5, 1]), H2_PROTOCOL_ERROR)
+    fatal(t, "bad hpack", frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, [0xff, 0x80]), H2_COMPRESSION_ERROR)
+    fatal(t, "push when disabled", frame(FRAME_PUSH_PROMISE, FLAG_END_HEADERS, 1, [0, 0, 0, 2, 0x82]), H2_PROTOCOL_ERROR)
+    fatal(t, "server enables push", settings_frame([[2, 1]]), H2_PROTOCOL_ERROR)
+    fatal(t, "window too large", settings_frame([[4, 0x80000000]]), H2_FLOW_CONTROL_ERROR)
+    fatal(t, "tiny max frame", settings_frame([[5, 1]]), H2_PROTOCOL_ERROR)
+    fatal(t, "zero window update", frame(FRAME_WINDOW_UPDATE, 0, 0, u32(0)), H2_PROTOCOL_ERROR)
+    fatal(t, "window overflow", frame(FRAME_WINDOW_UPDATE, 0, 0, u32(0x7fffffff)), H2_FLOW_CONTROL_ERROR)
+    fatal(t, "short ping", frame(FRAME_PING, 0, 0, [1]), H2_FRAME_SIZE_ERROR)
+    fatal(t, "lone continuation", frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, []), H2_PROTOCOL_ERROR)
+    broken: list[int] = frame(FRAME_HEADERS, 0, 1, [0x88])
+    broken.extend(frame(FRAME_PING, 0, 0, zeros(8)))
+    fatal(t, "interrupted header block", broken, H2_PROTOCOL_ERROR)
+    flood: list[int] = frame(FRAME_HEADERS, 0, 1, [0x88])
+    for i in range(100):
+        flood.extend(frame(FRAME_CONTINUATION, 0, 1, []))
+    fatal(t, "continuation flood", flood, H2_ENHANCE_YOUR_CALM)
+    huge: list[int] = frame(FRAME_HEADERS, 0, 1, zeros(16000))
+    for i in range(20):
+        huge.extend(frame(FRAME_CONTINUATION, 0, 1, zeros(16000)))
+    fatal(t, "header block too large", huge, H2_ENHANCE_YOUR_CALM)
+    pings: list[int] = []
+    one: list[int] = frame(FRAME_PING, 0, 0, zeros(8))
+    for i in range(10001):
+        pings.extend(one)
+    fatal(t, "ping flood", pings, H2_ENHANCE_YOUR_CALM)
+    h1: H2Connection = H2Connection(H2Config())
+    h1.feed([72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 48, 48])
+    check(t, "HTTP/1.1 answer refused", h1.error != "")
+
+
+def test_goaway_ping(t: Tally) -> None:
+    c: H2Connection = new_conn(H2Config())
+    a: int = get(c)
+    b: int = get(c)
+    c.take_output()
+    c.feed(frame(FRAME_PING, 0, 0, [1, 2, 3, 4, 5, 6, 7, 8]))
+    pong: Frame = frames_of(c.take_output(), 0)[0]
+    check(t, "ping answered", pong.flags == 1 and pong.payload == [1, 2, 3, 4, 5, 6, 7, 8])
+    last: list[int] = u32(a)
+    last.extend(u32(0))
+    c.feed(frame(FRAME_GOAWAY, 0, 0, last))
+    check(t, "no new streams", not c.can_open())
+    check(t, "older stream continues", c.is_open(a) and not c.is_open(b))
+    r: H2Response = c.take_response(b)
+    check(t, "newer stream retryable", r.retryable)
+    c.feed(headers_frame(Peer(), a, [[":status", "204"]], FLAG_END_HEADERS | FLAG_END_STREAM))
+    check(t, "older stream completes", c.take_response(a).ok())
+
+
+def refused(c: H2Connection, method: str, path: str, headers: list[list[str]]) -> bool:
+    try:
+        c.send_request(method, "https", "h", path, headers, [])
+    except ValueError:
+        return True
+    return False
+
+
+def test_request_validation(t: Tally) -> None:
+    c: H2Connection = new_conn(H2Config())
+    check(t, "empty path", refused(c, "GET", "", []))
+    check(t, "space in path", refused(c, "GET", "/a b", []))
+    check(t, "CR in value", refused(c, "GET", "/", [["a", "1\r\n"]]))
+    check(t, "pseudo header", refused(c, "GET", "/", [[":path", "/"]]))
+    check(t, "connection header", refused(c, "GET", "/", [["Connection", "close"]]))
+    check(t, "character above U+00FF", refused(c, "GET", "/", [["a", chr(0x100)]]))
+    check(t, "CONNECT", refused(c, "CONNECT", "/", []))
+    eq_int(t, "nothing was sent", len(c.take_output()), 0)
+    cfg: H2Config = H2Config()
+    cfg.headers_priority = [0, 257, 0]
+    bad: bool = False
+    try:
+        H2Connection(cfg)
+    except ValueError:
+        bad = True
+    check(t, "priority weight out of range", bad)
+    # an upload far past the idle-frame limit, acknowledged frame by frame
+    up: H2Config = H2Config()
+    up.max_idle_frames = 20
+    u: H2Connection = new_conn(up)
+    s: int = u.send_request("POST", "https", "h", "/", [], bytes_of(1000000))
+    u.feed(frame(FRAME_WINDOW_UPDATE, 0, s, u32(2000000)))
+    u.feed(frame(FRAME_WINDOW_UPDATE, 0, 0, u32(2000000)))
+    for i in range(60):
+        u.feed(frame(FRAME_WINDOW_UPDATE, 0, 0, u32(1)))
+    check(t, "window updates for sent data are no flood", u.error == "")
+
+
+class Script(Transport):
+    """Replays one chunk per read; records what was written."""
+
+    def __init__(self, reads: list[list[int]], end: int) -> None:
+        self.reads: list[list[int]] = reads
+        self.end = end
+        self.written = 0
+        self.closed = False
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        if len(self.reads) == 0:
+            return self.end
+        chunk: list[int] = self.reads.pop(0)
+        for i in range(len(chunk)):
+            buf[off + i] = u8(chunk[i])
+        return len(chunk)
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        self.written = self.written + n
+        return n
+
+    def timed_out(self, code: int) -> bool:
+        return code == -7
+
+    def close(self) -> int:
+        self.closed = True
+        return 0
+
+
+def test_client(t: Tally) -> None:
+    p: Peer = Peer()
+    reply: list[int] = headers_frame(p, 1, [[":status", "200"]], FLAG_END_HEADERS)
+    reply.extend(frame(FRAME_DATA, FLAG_END_STREAM, 1, [111, 107]))
+    reads: list[list[int]] = [settings_frame([]), reply]
+    client: H2Client = H2Client(Script(reads, 0), chrome_config())
+    r: H2Response = client.request("GET", "https", "h", "/", [], [])
+    check(t, "client response", r.ok() and r.status == 200 and len(r.body) == 2)
+    lost: H2Response = client.request("GET", "https", "h", "/", [], [])
+    check(t, "end of stream reported", not lost.ok() and not client.usable())
+    client.close()
+    slow: H2Client = H2Client(Script([settings_frame([])], -7), H2Config())
+    r2: H2Response = slow.request("GET", "https", "h", "/", [], [], 10)
+    eq_str(t, "timeout reported", r2.error, "http2: timed out")
+    check(t, "connection still usable", slow.usable())
+
+
+def main() -> None:
+    t: Tally = Tally()
+    test_huffman(t)
+    test_hpack_policy(t)
+    test_fingerprints(t)
+    test_response(t)
+    test_upload_flow(t)
+    test_download_flow(t)
+    test_stream_errors(t)
+    test_connection_errors(t)
+    test_goaway_ping(t)
+    test_request_validation(t)
+    test_client(t)
+    print("h2 client tests: " + str(t.checks) + " checks, " + str(t.failures) + " failures")
+    assert t.failures == 0
+
+main()

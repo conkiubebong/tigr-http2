@@ -81,6 +81,15 @@ def encode_settings(s: Settings) -> list[int]:
     return out
 
 
+def encode_setting_pairs(pairs: list[list[int]]) -> list[int]:
+    """Encode [identifier, value] pairs as a SETTINGS payload, in the order given."""
+    out: list[int] = []
+    for pair in pairs:
+        _push_u16be(out, pair[0])
+        _push_u32be(out, pair[1])
+    return out
+
+
 # ---- decode --------------------------------------------------------------
 
 def decode_settings(data: list[int]) -> Settings:

@@ -5,8 +5,8 @@ Encoder:
   - Checks the static table for a name-only match → literal with name index.
   - Falls back to literal with new name string.
   - All new literals use incremental indexing (adds to dynamic table).
-  - String values are always encoded as literal bytes (H=0); Huffman is never
-    emitted by this encoder.
+  - By default string values are literal bytes (H=0).  An HpackPolicy
+    selects Huffman coding and which names are not indexed.
 
 Decoder:
   - Handles all four header field representations defined in RFC 7541 §6.
@@ -98,105 +98,73 @@ _STATIC_COUNT: int = 61
 # =========================================================================
 
 _HUFF_CODE: list[int] = [
-    0x1ff8,     0x7fffd8,   0xfffffe2,  0xfffffe3,   #   0-  3
-    0xfffffe4,  0xfffffe5,  0xfffffe6,  0xfffffe7,   #   4-  7
-    0xfffffe8,  0xfffffe9,  0xfffffea,  0xfffffeb,   #   8- 11
-    0xfffffec,  0xfffffed,  0xfffffee,  0xfffffef,   #  12- 15
-    0xffffff0,  0xffffff1,  0xffffff2,  0x1ffffec,   #  16- 19
-    0xffffff3,  0x1ffffed,  0x1ffffee,  0x1ffffef,   #  20- 23
-    0xffffff4,  0xffffff5,  0x3ffffea,  0xffffff6,   #  24- 27
-    0x3ffffeb,  0x1fffff0,  0x1fffff1,  0xffffff7,   #  28- 31
-    0x14,       0x3f8,      0x3f9,      0xffa,       #  32- 35
-    0x1ff9,     0x15,       0xf8,       0x7fa,       #  36- 39
-    0x3fa,      0x3fb,      0xf9,       0x7fb,       #  40- 43
-    0xfa,       0x16,       0x17,       0x18,         #  44- 47
-    0x0,        0x1,        0x2,        0x19,         #  48- 51
-    0x1a,       0x1b,       0x1c,       0x1d,         #  52- 55
-    0x1e,       0x1f,       0x5c,       0xfb,         #  56- 59
-    0x7ffc,     0x20,       0xffb,      0x3fc,        #  60- 63
-    0x1ffa,     0x21,       0x5d,       0x5e,         #  64- 67
-    0x5f,       0x60,       0x61,       0x62,         #  68- 71
-    0x63,       0x64,       0x65,       0x66,         #  72- 75
-    0x67,       0x68,       0x69,       0x6a,         #  76- 79
-    0x6b,       0x6c,       0x6d,       0x6e,         #  80- 83
-    0x6f,       0x70,       0x71,       0x72,         #  84- 87
-    0xfc,       0x73,       0xfd,       0x1ffb,       #  88- 91
-    0x7fff0,    0x1ffc,     0x3ffc,     0x22,         #  92- 95
-    0x7ffd,     0x3,        0x23,       0x4,          #  96- 99
-    0x24,       0x5,        0x25,       0x26,         # 100-103
-    0x27,       0x6,        0x74,       0x75,         # 104-107
-    0x28,       0x29,       0x2a,       0x7,          # 108-111
-    0x2b,       0x76,       0x2c,       0x8,          # 112-115
-    0x9,        0x2d,       0x77,       0x78,         # 116-119
-    0x79,       0x7a,       0x7b,       0x7ffe,       # 120-123
-    0x7fc,      0x3ffd,     0x1ffd,     0xffffffc,    # 124-127
-    0xfffe6,    0x3fffd2,   0xfffe7,    0xfffe8,      # 128-131
-    0x3fffd3,   0x3fffd4,   0x3fffd5,   0x7fffd9,     # 132-135
-    0x3fffd6,   0x7fffda,   0x7fffdb,   0x7fffdc,     # 136-139
-    0x7fffdd,   0x7fffde,   0xffffea,   0x7fffdf,     # 140-143
-    0xffffeb,   0xffffec,   0xffffed,   0x3fffd7,     # 144-147
-    0x7fffe0,   0xffffee,   0x7fffe1,   0x7fffe2,     # 148-151
-    0x7fffe3,   0x7fffe4,   0x1fffdc,   0x3fffd8,     # 152-155
-    0x7fffe5,   0x3fffd9,   0x7fffe6,   0x7fffe7,     # 156-159
-    0xffffef,   0x3fffda,   0x1fffdd,   0xfffe9,      # 160-163
-    0x3fffdb,   0x3fffdc,   0x7fffe8,   0x7fffe9,     # 164-167
-    0x1fffde,   0x7fffea,   0x3fffdd,   0x3fffde,     # 168-171
-    0xfffff0,   0x1fffdf,   0x3fffdf,   0x7fffeb,     # 172-175
-    0x7fffec,   0x1fffe0,   0x1fffe1,   0x3fffe0,     # 176-179
-    0x1fffe2,   0x7fffed,   0x3fffe1,   0x7fffee,     # 180-183
-    0x7fffef,   0xfffea,    0x3fffe2,   0x3fffe3,     # 184-187
-    0x3fffe4,   0x7ffff0,   0x3fffe5,   0x3fffe6,     # 188-191
-    0x7ffff1,   0x3ffffe0,  0x3ffffe1,  0xfffeb,      # 192-195
-    0x7fff1,    0x3fffe7,   0x7ffff2,   0x3fffe8,     # 196-199
-    0x1ffffec,  0x3ffffe2,  0x3ffffe3,  0x3ffffe4,    # 200-203
-    0x7ffffde,  0x7ffffdf,  0x3ffffe5,  0xfffff1,     # 204-207
-    0x1ffffed,  0x7fff2,    0x1fffe3,   0x3ffffe6,    # 208-211
-    0x7ffffe0,  0x7ffffe1,  0x3ffffe7,  0x7ffffe2,    # 212-215
-    0xfffff2,   0x1fffe4,   0x1fffe5,   0x3ffffe8,    # 216-219
-    0x3ffffe9,  0xffffffd,  0x7ffffe3,  0x7ffffe4,    # 220-223
-    0x7ffffe5,  0xfffec,    0xfffff3,   0xfffed,      # 224-227
-    0x1fffe6,   0x3fffe9,   0x1fffe7,   0x1fffe8,     # 228-231
-    0x7ffff3,   0x3fffea,   0x3fffeb,   0x1ffffee,    # 232-235
-    0x1ffffef,  0xfffff4,   0xfffff5,   0x3ffffec,    # 236-239
-    0xfffff6,   0x3ffffed,  0xfffff7,   0x3ffffee,    # 240-243
-    0x3ffffef,  0xfffff8,   0x3fffff0,  0xfffff9,     # 244-247
-    0x3fffff1,  0xfffffa,   0x3fffff2,  0xfffffb,     # 248-251
-    0x3fffff3,  0xfffffc,   0x3fffff4,  0x3fffff5,    # 252-255
+    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,   # 0-7
+    0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec,   # 8-15
+    0xfffffed, 0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3,   # 16-23
+    0xffffff4, 0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb,   # 24-31
+    0x14, 0x3f8, 0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa,   # 32-39
+    0x3fa, 0x3fb, 0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18,   # 40-47
+    0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,   # 48-55
+    0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb, 0x3fc,   # 56-63
+    0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,   # 64-71
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,   # 72-79
+    0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72,   # 80-87
+    0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0, 0x1ffc, 0x3ffc, 0x22,   # 88-95
+    0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26,   # 96-103
+    0x27, 0x6, 0x74, 0x75, 0x28, 0x29, 0x2a, 0x7,   # 104-111
+    0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78,   # 112-119
+    0x79, 0x7a, 0x7b, 0x7ffe, 0x7fc, 0x3ffd, 0x1ffd, 0xffffffc,   # 120-127
+    0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4, 0x3fffd5, 0x7fffd9,   # 128-135
+    0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb, 0x7fffdf,   # 136-143
+    0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,   # 144-151
+    0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef,   # 152-159
+    0x3fffda, 0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde,   # 160-167
+    0x7fffea, 0x3fffdd, 0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec,   # 168-175
+    0x1fffe0, 0x1fffe1, 0x3fffe0, 0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef,   # 176-183
+    0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4, 0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1,   # 184-191
+    0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7, 0x7ffff2, 0x3fffe8, 0x1ffffec,   # 192-199
+    0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf, 0x3ffffe5, 0xfffff1, 0x1ffffed,   # 200-207
+    0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7, 0x7ffffe2, 0xfffff2,   # 208-215
+    0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4, 0x7ffffe5,   # 216-223
+    0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3,   # 224-231
+    0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4,   # 232-239
+    0x3ffffeb, 0x7ffffe6, 0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea,   # 240-247
+    0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,   # 248-255
 ]
 
 _HUFF_LEN: list[int] = [
-    13, 23, 28, 28, 28, 28, 28, 28,   #   0-  7
-    28, 28, 28, 28, 28, 28, 28, 28,   #   8- 15
-    28, 28, 28, 29, 28, 29, 29, 29,   #  16- 23
-    28, 28, 30, 28, 30, 29, 29, 28,   #  24- 31
-     6, 10, 10, 12, 13,  6,  8, 11,   #  32- 39
-    10, 10,  8, 11,  8,  6,  6,  6,   #  40- 47
-     5,  5,  5,  6,  6,  6,  6,  6,   #  48- 55
-     6,  6,  7,  8, 15,  6, 12, 10,   #  56- 63
-    13,  6,  7,  7,  7,  7,  7,  7,   #  64- 71
-     7,  7,  7,  7,  7,  7,  7,  7,   #  72- 79
-     7,  7,  7,  7,  7,  7,  7,  7,   #  80- 87
-     8,  7,  8, 13, 19, 13, 14,  6,   #  88- 95
-    15,  5,  6,  5,  6,  5,  6,  6,   #  96-103
+    13, 23, 28, 28, 28, 28, 28, 28,   # 0-7
+    28, 24, 30, 28, 28, 30, 28, 28,   # 8-15
+    28, 28, 28, 28, 28, 28, 30, 28,   # 16-23
+    28, 28, 28, 28, 28, 28, 28, 28,   # 24-31
+     6, 10, 10, 12, 13,  6,  8, 11,   # 32-39
+    10, 10,  8, 11,  8,  6,  6,  6,   # 40-47
+     5,  5,  5,  6,  6,  6,  6,  6,   # 48-55
+     6,  6,  7,  8, 15,  6, 12, 10,   # 56-63
+    13,  6,  7,  7,  7,  7,  7,  7,   # 64-71
+     7,  7,  7,  7,  7,  7,  7,  7,   # 72-79
+     7,  7,  7,  7,  7,  7,  7,  7,   # 80-87
+     8,  7,  8, 13, 19, 13, 14,  6,   # 88-95
+    15,  5,  6,  5,  6,  5,  6,  6,   # 96-103
      6,  5,  7,  7,  6,  6,  6,  5,   # 104-111
      6,  7,  6,  5,  5,  6,  7,  7,   # 112-119
      7,  7,  7, 15, 11, 14, 13, 28,   # 120-127
     20, 22, 20, 20, 22, 22, 22, 23,   # 128-135
     22, 23, 23, 23, 23, 23, 24, 23,   # 136-143
-    24, 24, 24, 22, 23, 24, 23, 23,   # 144-151
-    23, 23, 21, 22, 23, 22, 23, 23,   # 152-159
-    24, 22, 21, 20, 22, 22, 23, 23,   # 160-167
-    21, 23, 22, 22, 24, 21, 22, 23,   # 168-175
-    23, 21, 21, 22, 21, 23, 22, 23,   # 176-183
-    23, 20, 22, 22, 22, 23, 22, 22,   # 184-191
-    23, 26, 26, 20, 19, 22, 23, 22,   # 192-199
-    25, 26, 26, 26, 27, 27, 26, 24,   # 200-207
-    25, 19, 21, 26, 27, 27, 26, 27,   # 208-215
-    24, 21, 21, 26, 26, 28, 27, 27,   # 216-223
-    27, 20, 24, 20, 21, 22, 21, 21,   # 224-231
-    23, 22, 22, 25, 25, 24, 24, 30,   # 232-239
-    24, 30, 24, 30, 30, 24, 30, 24,   # 240-247
-    30, 24, 30, 24, 30, 24, 30, 30,   # 248-255
+    24, 24, 22, 23, 24, 23, 23, 23,   # 144-151
+    23, 21, 22, 23, 22, 23, 23, 24,   # 152-159
+    22, 21, 20, 22, 22, 23, 23, 21,   # 160-167
+    23, 22, 22, 24, 21, 22, 23, 23,   # 168-175
+    21, 21, 22, 21, 23, 22, 23, 23,   # 176-183
+    20, 22, 22, 22, 23, 22, 22, 23,   # 184-191
+    26, 26, 20, 19, 22, 23, 22, 25,   # 192-199
+    26, 26, 26, 27, 27, 26, 24, 25,   # 200-207
+    19, 21, 26, 27, 27, 26, 27, 24,   # 208-215
+    21, 21, 26, 26, 28, 27, 27, 27,   # 216-223
+    20, 24, 20, 21, 22, 21, 21, 23,   # 224-231
+    22, 22, 25, 25, 24, 24, 26, 23,   # 232-239
+    26, 27, 26, 26, 27, 27, 27, 27,   # 240-247
+    27, 28, 27, 27, 27, 27, 27, 26,   # 248-255
 ]
 
 
@@ -236,6 +204,11 @@ def _check_length(data: list[int], pos: int, length: int) -> None:
     """Raise ValueError unless `length` values are left at data[pos:]."""
     if length > len(data) - pos:
         raise ValueError("hpack: truncated header block")
+
+
+def _check_list_size(size: int, limit: int) -> None:
+    if size > limit:
+        raise ValueError("hpack: header list too large")
 
 
 def _check_bytes(data: list[int]) -> None:
@@ -279,48 +252,82 @@ def _decode_int(data: list[int], pos: int, prefix_bits: int) -> list[int]:
 # String coding (RFC 7541 §5.2)
 # =========================================================================
 
-def _huffman_decode(data: list[int], byte_start: int, byte_len: int) -> str:
-    """Decode a Huffman-encoded string from data[byte_start:byte_start+byte_len]."""
-    result: str = ""
-    # Build a bit reader over the given byte range
-    bit_pos: int = 0
-    total_bits: int = byte_len * 8
-
-    while bit_pos < total_bits:
-        # Try each symbol (linear scan)
-        matched: int = -1
-        matched_len: int = 0
+def _huffman_tables() -> list[list[int]]:
+    """Canonical decoding tables: [first code, count, offset] by length, then symbols."""
+    first: list[int] = []
+    count: list[int] = []
+    offset: list[int] = []
+    symbols: list[int] = []
+    length: int = 0
+    while length <= 30:
+        first.append(0)
+        count.append(0)
+        offset.append(len(symbols))
         sym: int = 0
         while sym < 256:
-            code_len: int = _HUFF_LEN[sym]
-            if bit_pos + code_len > total_bits:
-                sym = sym + 1
-                continue
-            # Extract code_len bits starting at bit_pos
-            code: int = _HUFF_CODE[sym]
-            bits_match: bool = True
-            bit: int = 0
-            while bit < code_len:
-                byte_idx: int = byte_start + ((bit_pos + bit) >> 3)
-                bit_in_byte: int = 7 - ((bit_pos + bit) & 7)
-                data_bit: int = (data[byte_idx] >> bit_in_byte) & 1
-                code_bit: int = (code >> (code_len - 1 - bit)) & 1
-                if data_bit != code_bit:
-                    bits_match = False
-                    break
-                bit = bit + 1
-            if bits_match:
-                matched = sym
-                matched_len = code_len
-                break
+            if _HUFF_LEN[sym] == length:
+                if count[length] == 0:
+                    first[length] = _HUFF_CODE[sym]
+                count[length] = count[length] + 1
+                symbols.append(sym)
             sym = sym + 1
-        if matched < 0:
-            # Remaining bits must be EOS padding (all 1s)
-            break
-        result = result + chr(matched)
-        bit_pos = bit_pos + matched_len
+        length = length + 1
+    return [first, count, offset, symbols]
+
+
+def _huffman_decode(tables: list[list[int]], data: list[int], byte_start: int, byte_len: int) -> list[int]:
+    """Decode the Huffman-coded bytes data[byte_start:byte_start+byte_len].
+
+    Raises ValueError for the EOS symbol or invalid padding (RFC 7541 5.2).
+    """
+    result: list[int] = []
+    code: int = 0
+    n: int = 0
+    i: int = 0
+    while i < byte_len:
+        b: int = data[byte_start + i]
+        bit: int = 7
+        while bit >= 0:
+            code = code * 2 + ((b >> bit) & 1)
+            n = n + 1
+            delta: int = code - tables[0][n]
+            if delta >= 0 and delta < tables[1][n]:
+                result.append(tables[3][tables[2][n] + delta])
+                code = 0
+                n = 0
+            elif n >= 30:
+                raise ValueError("hpack: invalid huffman code")
+            bit = bit - 1
+        i = i + 1
+    if n > 7 or code != (1 << n) - 1:
+        raise ValueError("hpack: invalid huffman padding")
     return result
 
+
+def _huffman_length(s: str) -> int:
+    bits: int = 0
+    i: int = 0
+    while i < len(s):
+        bits = bits + _HUFF_LEN[ord(s[i])]
+        i = i + 1
+    return (bits + 7) // 8
+
+
+def _huffman_encode(out: list[int], s: str) -> None:
+    acc: int = 0
+    bits: int = 0
+    i: int = 0
+    while i < len(s):
+        c: int = ord(s[i])
+        acc = (acc << _HUFF_LEN[c]) | _HUFF_CODE[c]
+        bits = bits + _HUFF_LEN[c]
+        while bits >= 8:
+            bits = bits - 8
+            out.append((acc >> bits) & 0xff)
+        acc = acc & ((1 << bits) - 1)
+        i = i + 1
+    if bits > 0:
+        out.append(((acc << (8 - bits)) | (0xff >> bits)) & 0xff)
 
 def _check_chars(s: str) -> None:
     """Raise ValueError unless every character of s fits in one byte."""
@@ -332,9 +339,15 @@ def _check_chars(s: str) -> None:
         i = i + 1
 
 
-def _encode_str_literal(out: list[int], s: str) -> None:
-    """Encode a string as a literal (H=0) HPACK string."""
+def _encode_str_literal(out: list[int], s: str, huffman: int = 0) -> None:
+    """Encode an HPACK string; `huffman` is one of the HUFFMAN_* constants."""
     n: int = len(s)
+    if huffman != HUFFMAN_NEVER:
+        packed: int = _huffman_length(s)
+        if huffman == HUFFMAN_ALWAYS or packed < n:
+            _encode_int(out, 7, 0x80, packed)
+            _huffman_encode(out, s)
+            return
     _encode_int(out, 7, 0, n)   # H=0 flag, then length
     i: int = 0
     while i < n:
@@ -342,7 +355,7 @@ def _encode_str_literal(out: list[int], s: str) -> None:
         i = i + 1
 
 
-def _decode_str(data: list[int], pos: int) -> list[int]:
+def _decode_str(tables: list[list[int]], data: list[int], pos: int) -> list[int]:
     """Decode an HPACK string starting at data[pos].
 
     Returns a list[int] [byte0, byte1, ..., byteN, new_pos] where the last
@@ -359,13 +372,9 @@ def _decode_str(data: list[int], pos: int) -> list[int]:
     _check_length(data, pos, length)
     char_bytes: list[int] = []
     if huffman == 1:
-        text: str = _huffman_decode(data, pos, length)
-        i: int = 0
-        while i < len(text):
-            char_bytes.append(ord(text[i]))
-            i = i + 1
+        char_bytes = _huffman_decode(tables, data, pos, length)
     else:
-        i = 0
+        i: int = 0
         while i < length:
             char_bytes.append(data[pos + i])
             i = i + 1
@@ -463,6 +472,42 @@ def _get_entry(dyn: list[list[str]], index: int) -> list[str]:
 
 
 # =========================================================================
+# Encoding policy
+# =========================================================================
+
+HUFFMAN_NEVER: int = 0      # strings are sent as they are
+HUFFMAN_SHORTER: int = 1    # Huffman only when it is strictly shorter
+HUFFMAN_ALWAYS: int = 2
+
+
+class HpackPolicy:
+    """How the encoder represents fields.  The defaults are the plain encoder:
+    no Huffman, every new field enters the dynamic table."""
+
+    huffman: int
+    no_index: list[str]       # literal without indexing
+    never_index: list[str]    # literal never indexed
+    cookie_never_below: int   # "cookie" values shorter than this are never indexed
+    skip_large: bool          # do not index an entry over 3/4 of the table
+
+    def __init__(self) -> None:
+        self.huffman = HUFFMAN_NEVER
+        self.no_index = []
+        self.never_index = []
+        self.cookie_never_below = 0
+        self.skip_large = False
+
+
+def _contains(names: list[str], name: str) -> bool:
+    i: int = 0
+    while i < len(names):
+        if names[i] == name:
+            return True
+        i = i + 1
+    return False
+
+
+# =========================================================================
 # Public encoder
 # =========================================================================
 
@@ -470,11 +515,49 @@ class HpackEncoder:
     _dyn: list[list[str]]
     _dyn_size: int
     _max_size: int
+    _huffman: int
+    _no_index: list[str]
+    _never_index: list[str]
+    _cookie_never_below: int
+    _skip_large: bool
+    _update_to: int      # smallest size not yet announced, -1 when none
 
     def __init__(self, max_table_size: int = 4096) -> None:
         self._dyn = []
         self._dyn_size = 0
         self._max_size = max_table_size
+        self._huffman = HUFFMAN_NEVER
+        self._no_index = []
+        self._never_index = []
+        self._cookie_never_below = 0
+        self._skip_large = False
+        self._update_to = -1
+
+    def set_policy(self, policy: HpackPolicy) -> None:
+        """Use `policy` for the blocks encoded from now on (it is copied)."""
+        self._huffman = policy.huffman
+        no_index: list[str] = []
+        for a in policy.no_index:
+            no_index.append(a)
+        never: list[str] = []
+        for b in policy.never_index:
+            never.append(b)
+        self._no_index = no_index
+        self._never_index = never
+        self._cookie_never_below = policy.cookie_never_below
+        self._skip_large = policy.skip_large
+
+    def set_max_table_size(self, size: int) -> None:
+        """Change the dynamic table size (e.g. after the peer's SETTINGS).  The
+        next block starts with the size update of RFC 7541 4.2."""
+        if size == self._max_size:
+            return
+        if self._update_to < 0 or size < self._update_to:
+            self._update_to = size
+        self._max_size = size
+        ref: list[int] = [self._dyn_size]
+        _dyn_evict(self._dyn, ref, size)
+        self._dyn_size = ref[0]
 
     def encode(self, headers: list[list[str]]) -> list[int]:
         """Encode a list of [name, value] pairs into HPACK bytes.
@@ -491,6 +574,12 @@ class HpackEncoder:
 
         out: list[int] = []
         dyn_size_ref: list[int] = [self._dyn_size]
+        if self._update_to >= 0:
+            # §6.3 size update: the smallest size first, then the final one
+            _encode_int(out, 5, 0x20, self._update_to)
+            if self._update_to != self._max_size:
+                _encode_int(out, 5, 0x20, self._max_size)
+            self._update_to = -1
 
         i: int = 0
         while i < len(headers):
@@ -498,25 +587,39 @@ class HpackEncoder:
             name: str = pair[0]
             value: str = pair[1]
 
-            exact_idx: int = _lookup_exact(self._dyn, name, value)
+            # 0 incremental indexing, 1 without indexing, 2 never indexed
+            mode: int = 0
+            if _contains(self._never_index, name) or (name == "cookie" and len(value) < self._cookie_never_below):
+                mode = 2
+            elif _contains(self._no_index, name) or (self._skip_large and _entry_size(name, value) * 4 > self._max_size * 3):
+                mode = 1
+
+            exact_idx: int = 0
+            if mode != 2:
+                exact_idx = _lookup_exact(self._dyn, name, value)
             if exact_idx > 0:
                 # §6.1 Indexed Header Field Representation: 1XXXXXXX
                 _encode_int(out, 7, 0x80, exact_idx)
             else:
                 name_idx: int = _lookup_name(self._dyn, name)
+                prefix: int = 6
+                flags: int = 0x40          # §6.2.1 incremental indexing
+                if mode == 1:
+                    prefix = 4
+                    flags = 0x00           # §6.2.2 without indexing
+                elif mode == 2:
+                    prefix = 4
+                    flags = 0x10           # §6.2.3 never indexed
                 if name_idx > 0:
-                    # §6.2.1 Literal with incremental indexing, indexed name
-                    _encode_int(out, 6, 0x40, name_idx)
+                    _encode_int(out, prefix, flags, name_idx)
                 else:
-                    # §6.2.1 Literal with incremental indexing, new name
-                    out.append(0x40)
-                    _encode_str_literal(out, name)
-                _encode_str_literal(out, value)
-                # Add to dynamic table
-                _dyn_add(self._dyn, dyn_size_ref, self._max_size, name, value)
+                    out.append(flags)
+                    _encode_str_literal(out, name, self._huffman)
+                _encode_str_literal(out, value, self._huffman)
+                if mode == 0:
+                    _dyn_add(self._dyn, dyn_size_ref, self._max_size, name, value)
 
             i = i + 1
-
         self._dyn_size = dyn_size_ref[0]
         return out
 
@@ -530,12 +633,21 @@ class HpackDecoder:
     _dyn_size: int
     _max_size: int      # current size, as last set by the peer
     _size_limit: int    # configured size, the most the peer may set
+    _max_list: int      # most name + value + 32 bytes per block, 0 = no limit
+    _huff: list[list[int]]
 
     def __init__(self, max_table_size: int = 4096) -> None:
         self._dyn = []
         self._dyn_size = 0
         self._max_size = max_table_size
         self._size_limit = max_table_size
+        self._max_list = 0
+        self._huff = _huffman_tables()
+
+    def set_max_list_size(self, size: int) -> None:
+        """Refuse blocks whose decoded list is larger than `size`, counted as in
+        SETTINGS_MAX_HEADER_LIST_SIZE.  0 removes the limit."""
+        self._max_list = size
 
     def decode(self, data: list[int]) -> list[list[str]]:
         """Decode HPACK bytes into a list of [name, value] pairs.
@@ -549,7 +661,14 @@ class HpackDecoder:
         n: int = len(data)
         dyn_size_ref: list[int] = [self._dyn_size]
 
+        list_size: int = 0
+        counted: int = 0
         while pos < n:
+            if self._max_list > 0:
+                while counted < len(headers):
+                    list_size = list_size + _entry_size(headers[counted][0], headers[counted][1])
+                    counted = counted + 1
+                _check_list_size(list_size, self._max_list)
             first: int = data[pos]
 
             if (first & 0x80) != 0:
@@ -569,10 +688,10 @@ class HpackDecoder:
                     ne: list[str] = _get_entry(self._dyn, name_idx)
                     name: str = ne[0]
                 else:
-                    nr: list[int] = _decode_str(data, pos)
+                    nr: list[int] = _decode_str(self._huff, data, pos)
                     name = _str_result_text(nr)
                     pos = _str_result_pos(nr)
-                vr: list[int] = _decode_str(data, pos)
+                vr: list[int] = _decode_str(self._huff, data, pos)
                 value: str = _str_result_text(vr)
                 pos = _str_result_pos(vr)
                 headers.append([name, value])
@@ -601,13 +720,18 @@ class HpackDecoder:
                     ne = _get_entry(self._dyn, name_idx)
                     name = ne[0]
                 else:
-                    nr = _decode_str(data, pos)
+                    nr = _decode_str(self._huff, data, pos)
                     name = _str_result_text(nr)
                     pos = _str_result_pos(nr)
-                vr = _decode_str(data, pos)
+                vr = _decode_str(self._huff, data, pos)
                 value = _str_result_text(vr)
                 pos = _str_result_pos(vr)
                 headers.append([name, value])
                 # No dynamic table insertion
 
+        if self._max_list > 0:
+            while counted < len(headers):
+                list_size = list_size + _entry_size(headers[counted][0], headers[counted][1])
+                counted = counted + 1
+            _check_list_size(list_size, self._max_list)
         return headers

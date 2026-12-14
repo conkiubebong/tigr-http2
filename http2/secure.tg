@@ -1,0 +1,59 @@
+"""HTTP/2 over TLS (ALPN "h2"), over tigr_tls's `tls_net`.
+
+    from tls import ClientConfig
+    from http2.secure import h2_tls_connect
+
+    cfg = ClientConfig("example.org")      # seed, now_ms and roots as tls_net needs
+    client = h2_tls_connect("example.org:443", cfg, chrome_config(), 10000)
+    if client.error() != "":
+        print(client.error())
+
+Needs the tigr_tls and tigr_net modules.
+"""
+
+from tls import ClientConfig
+from tls_net import TlsConn, tls_dial
+from tigr_net import NET_E_TIMEOUT
+from http2 import H2Config, H2Client, Transport
+
+
+class TlsTransport(Transport):
+    """A TlsConn that finished its handshake."""
+
+    def __init__(self, stream: TlsConn) -> None:
+        self.stream: TlsConn = stream
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        return self.stream.read(buf, off, n)
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        return self.stream.write(buf, off, n)
+
+    def set_deadline(self, timeout_ms: int) -> None:
+        self.stream.conn.set_deadline(timeout_ms)
+
+    def timed_out(self, code: int) -> bool:
+        return code == -NET_E_TIMEOUT
+
+    def close(self) -> int:
+        return self.stream.close()
+
+
+def h2_tls_connect(addr: str, cfg: ClientConfig, config: H2Config, timeout_ms: int) -> H2Client:
+    """Connect to "host:port", do the TLS handshake and require ALPN "h2".
+
+    An empty `cfg.alpn` is filled with what browsers offer.  A failure is in
+    `error()` of the result.
+    """
+    if len(cfg.alpn) == 0:
+        cfg.alpn = ["h2", "http/1.1"]
+    stream: TlsConn = tls_dial(addr, cfg, timeout_ms)
+    problem: str = ""
+    if stream.err < 0:
+        problem = "tls " + addr + ": " + stream.error_text()
+    elif stream.tls.alpn_protocol() != "h2":
+        problem = "tls " + addr + ": the server did not select h2"
+    client: H2Client = H2Client(TlsTransport(stream), config)
+    if problem != "":
+        client.conn.error = problem
+    return client

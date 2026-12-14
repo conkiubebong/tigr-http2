@@ -1,0 +1,100 @@
+"""The checks both interop clients run against tests/interop/main.go."""
+
+from http2 import H2Client, H2Response, H2_INTERNAL_ERROR
+
+
+def _text(data: list[u8]) -> str:
+    s: str = ""
+    for b in data:
+        s = s + chr(int(b))
+    return s
+
+
+def _pattern(n: int) -> list[u8]:
+    out: list[u8] = []
+    for i in range(n):
+        out.append(u8(i % 251))
+    return out
+
+
+def _is_pattern(data: list[u8], n: int) -> bool:
+    if len(data) != n:
+        return False
+    for i in range(n):
+        if int(data[i]) != i % 251:
+            return False
+    return True
+
+
+def _check(label: str, name: str, cond: bool, detail: str) -> int:
+    if cond:
+        print("ok   " + label + " " + name)
+        return 0
+    print("FAIL " + label + " " + name + " " + detail)
+    return 1
+
+
+def run_checks(label: str, client: H2Client, scheme: str, host: str) -> int:
+    """Return the number of failed checks."""
+    bad: int = 0
+    if client.error() != "":
+        print("FAIL " + label + " connect: " + client.error())
+        return 1
+    none: list[list[str]] = []
+    empty: list[u8] = []
+
+    headers: list[list[str]] = [["user-agent", "tigr-h2"], ["x-long", "v" * 20000], ["cookie", "a=1; b=2"]]
+    r: H2Response = client.request("GET", scheme, host, "/echo", headers, empty, 10000)
+    bad = bad + _check(label, "GET, request CONTINUATION", r.ok() and r.status == 200 and r.header("x-method") == "GET" and r.header("x-host") == host, r.error)
+    echoed: str = _text(r.body)
+    bad = bad + _check(label, "headers arrived", "user-agent: tigr-h2" in echoed and "a=1" in echoed and len(echoed) > 20000, str(len(echoed)))
+
+    r = client.request("GET", scheme, host, "/echo", headers, empty, 10000)
+    bad = bad + _check(label, "repeat request (dynamic table)", r.ok() and len(_text(r.body)) == len(echoed), r.error)
+
+    upload: list[u8] = _pattern(400000)
+    r = client.request("POST", scheme, host, "/echo", none, upload, 60000)
+    bad = bad + _check(label, "upload 400000 across flow control", r.ok() and r.header("x-body-len") == "400000" and r.header("x-body-pattern") == "true", r.error + " " + r.header("x-body-len"))
+
+    r = client.request("GET", scheme, host, "/bytes/1000000", none, empty, 60000)
+    bad = bad + _check(label, "download 1000000", r.ok() and _is_pattern(r.body, 1000000), r.error + " " + str(len(r.body)))
+    r = client.request("GET", scheme, host, "/bytes/17000000", none, empty, 300000)
+    bad = bad + _check(label, "download past the connection window", r.ok() and len(r.body) == 17000000, r.error + " " + str(len(r.body)))
+
+    r = client.request("HEAD", scheme, host, "/bytes/100", none, empty, 10000)
+    bad = bad + _check(label, "HEAD", r.ok() and len(r.body) == 0 and r.header("content-length") == "100", r.error)
+
+    r = client.request("GET", scheme, host, "/bigheaders", none, empty, 10000)
+    big_ok: bool = r.ok() and r.status == 201 and len(r.header("x-big-19")) == 3000
+    cookies: int = 0
+    for h in r.headers:
+        if h[0] == "set-cookie":
+            cookies = cookies + 1
+    bad = bad + _check(label, "response CONTINUATION, repeated headers", big_ok and cookies == 2, r.error)
+    bad = bad + _check(label, "non-ASCII header bytes", r.header("x-latin") == "caf" + chr(0xc3) + chr(0xa9), r.header("x-latin"))
+
+    r = client.request("GET", scheme, host, "/trailers", none, empty, 10000)
+    trail: bool = r.ok() and len(r.trailers) == 1 and len(r.informational) == 1
+    bad = bad + _check(label, "103 and trailers", trail and _text(r.body) == "payload", r.error)
+
+    r = client.request("GET", scheme, host, "/reset", none, empty, 10000)
+    bad = bad + _check(label, "RST_STREAM reported", not r.ok() and r.error_code == H2_INTERNAL_ERROR and client.usable(), r.error)
+
+    r = client.request("GET", scheme, host, "/slow", none, empty, 800)
+    bad = bad + _check(label, "overall timeout", r.error == "http2: timed out" and client.usable(), r.error)
+
+    # more streams than the server allows at once (4)
+    ids: list[int] = []
+    for i in range(12):
+        ids.append(client.start("GET", scheme, host, "/bytes/50000", none, empty, 10000))
+    done: int = 0
+    for i in range(12):
+        one: H2Response = client.wait(ids[11 - i], 30000)
+        if one.ok() and _is_pattern(one.body, 50000):
+            done = done + 1
+    bad = bad + _check(label, "12 overlapping streams", done == 12, str(done))
+
+    bad = bad + _check(label, "PING", client.ping(5000), client.error())
+    client.close()
+    bad = bad + _check(label, "closed", not client.usable(), "")
+    return bad

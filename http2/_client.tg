@@ -1,0 +1,168 @@
+"""A blocking client over an abstract byte transport.
+
+`Transport` follows the contract of a tigr_net Conn: results are ints, `>= 0` is
+success and `< 0` an error.  `http2.tcp` and `http2.tls` have the adapters.
+"""
+
+from ._config import H2Config
+from ._conn import H2Connection, H2Response
+
+_READ_SIZE: int = 32768
+
+
+class Transport:
+    """A connected byte stream.  Subclass it and override every method."""
+
+    def __init__(self) -> None:
+        pass
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        """Up to `n` bytes into buf[off:]; 0 at end of stream."""
+        return -1
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        """Send all `n` bytes of buf[off:] or fail."""
+        return -1
+
+    def set_deadline(self, timeout_ms: int) -> None:
+        """Fail reads and writes after `timeout_ms` from now; -1 removes it."""
+        pass
+
+    def timed_out(self, code: int) -> bool:
+        """Whether the error `code` of read or write means the deadline passed."""
+        return False
+
+    def close(self) -> int:
+        return 0
+
+
+class H2Client:
+    """One connection.  `conn` is the protocol state, for inspection.
+
+    Requests may overlap: `start` several, then `wait` for each.  A timeout of
+    -1 waits without limit; otherwise it bounds the whole call, however slowly
+    the server sends.
+    """
+
+    def __init__(self, transport: Transport, config: H2Config) -> None:
+        self.transport: Transport = transport
+        self.conn: H2Connection = H2Connection(config)
+        self._buf: list[u8] = []
+        for i in range(_READ_SIZE):
+            self._buf.append(u8(0))
+        self._timed_out = False
+        self._closed = False
+        self._pings = 0
+        self._flush()
+
+    def error(self) -> str:
+        """Why the connection is unusable, "" while it works."""
+        return self.conn.error
+
+    def usable(self) -> bool:
+        """Whether another request may be started."""
+        return self.conn.error == "" and not self.conn.goaway_received
+
+    def _flush(self) -> None:
+        out: list[int] = self.conn.take_output()
+        if len(out) == 0 or self._closed:
+            return
+        raw: list[u8] = []
+        for b in out:
+            raw.append(u8(b))
+        r: int = self.transport.write(raw, 0, len(raw))
+        if r < 0:
+            if self.transport.timed_out(r):
+                self._timed_out = True
+            # A partly written frame cannot be resumed.
+            self.conn.eof()
+
+    def _step(self) -> None:
+        """Write what is queued, then read once and process it."""
+        self._flush()
+        if self.conn.error != "":
+            return
+        n: int = self.transport.read(self._buf, 0, _READ_SIZE)
+        if n > 0:
+            data: list[int] = []
+            for i in range(n):
+                data.append(int(self._buf[i]))
+            self.conn.feed(data)
+        elif n < 0 and self.transport.timed_out(n):
+            self._timed_out = True
+            return
+        else:
+            self.conn.eof()
+        self._flush()
+
+    def _begin(self, timeout_ms: int) -> None:
+        self._timed_out = False
+        self.transport.set_deadline(timeout_ms)
+
+    def _end(self) -> None:
+        self.transport.set_deadline(-1)
+
+    def start(self, method: str, scheme: str, authority: str, path: str,
+              headers: list[list[str]], body: list[u8], timeout_ms: int = -1) -> int:
+        """Send a request and return its stream id, without waiting for the
+        response.  Waits when the server's stream limit is reached.  Raises
+        ValueError for an invalid request or an unusable connection."""
+        self._begin(timeout_ms)
+        while not self.conn.can_open() and self.usable() and self.conn.open_streams() > 0 and not self._timed_out:
+            self._step()
+        self._check_free()
+        sid: int = self.conn.send_request(method, scheme, authority, path, headers, body)
+        self._flush()
+        self._end()
+        return sid
+
+    def _check_free(self) -> None:
+        if self._timed_out:
+            self._end()
+            raise ValueError("http2: timed out waiting for a free stream")
+
+    def wait(self, stream_id: int, timeout_ms: int = -1) -> H2Response:
+        """Run the connection until the stream is finished and take its response.
+        A failure is reported in the response's `error`."""
+        self._begin(timeout_ms)
+        while self.conn.is_open(stream_id) and not self._timed_out:
+            self._step()
+        timed_out: bool = self._timed_out
+        self._end()
+        response: H2Response = self.conn.take_response(stream_id)
+        if timed_out and not response.complete and (response.error == "" or response.error == "cancelled"):
+            response.error = "http2: timed out"
+        # a cancelled stream still has its RST_STREAM to go out
+        self.transport.set_deadline(5000)
+        self._flush()
+        self._end()
+        return response
+
+    def request(self, method: str, scheme: str, authority: str, path: str,
+                headers: list[list[str]], body: list[u8], timeout_ms: int = -1) -> H2Response:
+        sid: int = self.start(method, scheme, authority, path, headers, body, timeout_ms)
+        return self.wait(sid, timeout_ms)
+
+    def ping(self, timeout_ms: int = -1) -> bool:
+        """Send PING and wait for the answer."""
+        if self.conn.error != "":
+            return False
+        self._pings = self._pings + 1
+        before: int = self.conn.ping_acks
+        data: list[int] = [0, 0, 0, 0, 0, 0, (self._pings >> 8) & 0xff, self._pings & 0xff]
+        self.conn.ping(data)
+        self._begin(timeout_ms)
+        while self.conn.ping_acks == before and self.conn.error == "" and not self._timed_out:
+            self._step()
+        self._end()
+        return self.conn.ping_acks > before
+
+    def close(self) -> None:
+        """Send GOAWAY and close the transport."""
+        if self._closed:
+            return
+        self.conn.close()
+        self.transport.set_deadline(2000)
+        self._flush()
+        self._closed = True
+        self.transport.close()

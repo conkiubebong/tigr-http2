@@ -7,6 +7,9 @@ HpackEncoder(max_table_size: int = 4096)
 HpackEncoder.encode(headers: list[list[str]]) -> list[int]
 HpackDecoder(max_table_size: int = 4096)
 HpackDecoder.decode(data: list[int]) -> list[list[str]]
+HpackEncoder.set_policy(policy: HpackPolicy)
+HpackEncoder.set_max_table_size(size: int)
+HpackDecoder.set_max_list_size(size: int)
 ```
 
 ## One encoder and one decoder per connection
@@ -36,11 +39,25 @@ main()
 
 ## What the encoder emits
 
-- A header found in the static or dynamic table with the same name and value becomes an index.
-- Every other header is a literal with incremental indexing, so it is added to the dynamic table. This includes values such as `authorization` and `cookie`; there is no never-indexed option.
-- Strings are never Huffman coded.
-- No dynamic table size update is emitted.
+Without a policy:
 
+- A header found in the static or dynamic table with the same name and value becomes an index.
+- Every other header is a literal with incremental indexing, so it is added to the dynamic table, `authorization` and `cookie` included.
+- Strings are not Huffman coded.
+
+An `HpackPolicy` changes this:
+
+| Field | Effect |
+|---|---|
+| `huffman` | `HUFFMAN_NEVER`, `HUFFMAN_SHORTER` (only when strictly shorter) or `HUFFMAN_ALWAYS` |
+| `no_index` | names sent as literals without indexing |
+| `never_index` | names sent as never-indexed literals |
+| `cookie_never_below` | never index a `cookie` value shorter than this |
+| `skip_large` | do not index an entry over 3/4 of the table |
+
+`browser_hpack()` returns the choices of nghttp2, which the [client presets](fingerprints.md) use.
+
+`set_max_table_size` changes the table size; the next block starts with the size update.
 ## What the decoder accepts
 
 Indexed fields, all three literal forms, Huffman-coded strings and dynamic table size updates.
@@ -59,11 +76,11 @@ def main() -> None:
 main()
 ```
 
-`decode` raises `ValueError` for an index that does not exist, a truncated block, an integer that is too large, a value outside 0 to 255 and a table size update above the configured size. After an error the table may be partly updated, so close the connection (HTTP/2 `COMPRESSION_ERROR`). Not every malformed input is detected, see [Limitations](limitations.md).
+`decode` raises `ValueError` for an index that does not exist, a truncated block, an integer that is too large, a value outside 0 to 255 and a table size update above the configured size. After an error the table may be partly updated, so close the connection (HTTP/2 `COMPRESSION_ERROR`). `decode` also raises for invalid Huffman padding, the EOS symbol and, after `set_max_list_size`, a decoded list over the limit.
 
 ## Table size
 
-Give `HpackDecoder` the `header_table_size` you announce in your [SETTINGS](settings.md), and `HpackEncoder` a size no larger than the one your peer announced. The configured size cannot be changed after construction. The decoder follows the size updates the peer sends, up to the configured size.
+Give `HpackDecoder` the `header_table_size` you announce in your [SETTINGS](settings.md), and `HpackEncoder` a size no larger than the one your peer announced. The decoder's size cannot be changed after construction. The decoder follows the size updates the peer sends, up to the configured size.
 
 ## Characters
 

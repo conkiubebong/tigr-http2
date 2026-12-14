@@ -1,0 +1,1056 @@
+"""Client side of an HTTP/2 connection, without I/O (RFC 9113).
+
+Feed it the bytes read from the server, write the bytes it hands out:
+
+    conn = H2Connection(chrome_config())
+    sid = conn.send_request("GET", "https", "example.com", "/", [], [])
+    ... write conn.take_output(), read, conn.feed(bytes), until not conn.is_open(sid)
+    response = conn.take_response(sid)
+
+Nothing here raises for what the server sends: a connection error queues GOAWAY
+and sets `error`, a stream error queues RST_STREAM and sets the response's
+`error`.
+"""
+
+from ._frame import (
+    FRAME_DATA, FRAME_HEADERS, FRAME_PRIORITY, FRAME_RST_STREAM,
+    FRAME_SETTINGS, FRAME_PUSH_PROMISE, FRAME_PING, FRAME_GOAWAY,
+    FRAME_WINDOW_UPDATE, FRAME_CONTINUATION,
+    FLAG_END_STREAM, FLAG_END_HEADERS, FLAG_PADDED, FLAG_PRIORITY,
+    Frame, encode_frame, decode_frame,
+)
+from ._hpack import HpackEncoder, HpackDecoder
+from ._settings import encode_setting_pairs
+from ._config import H2Config
+
+# ---- error codes (RFC 9113 §7) -------------------------------------------
+
+H2_NO_ERROR: int = 0x0
+H2_PROTOCOL_ERROR: int = 0x1
+H2_INTERNAL_ERROR: int = 0x2
+H2_FLOW_CONTROL_ERROR: int = 0x3
+H2_SETTINGS_TIMEOUT: int = 0x4
+H2_STREAM_CLOSED: int = 0x5
+H2_FRAME_SIZE_ERROR: int = 0x6
+H2_REFUSED_STREAM: int = 0x7
+H2_CANCEL: int = 0x8
+H2_COMPRESSION_ERROR: int = 0x9
+H2_CONNECT_ERROR: int = 0xa
+H2_ENHANCE_YOUR_CALM: int = 0xb
+H2_INADEQUATE_SECURITY: int = 0xc
+H2_HTTP_1_1_REQUIRED: int = 0xd
+
+_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+_MAX_WINDOW: int = 0x7fffffff
+_DEFAULT_WINDOW: int = 65535
+
+
+def h2_error_name(code: int) -> str:
+    names: list[str] = ["NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR",
+                        "SETTINGS_TIMEOUT", "STREAM_CLOSED", "FRAME_SIZE_ERROR", "REFUSED_STREAM",
+                        "CANCEL", "COMPRESSION_ERROR", "CONNECT_ERROR", "ENHANCE_YOUR_CALM",
+                        "INADEQUATE_SECURITY", "HTTP_1_1_REQUIRED"]
+    if code >= 0 and code < len(names):
+        return names[code]
+    return "error " + str(code)
+
+
+class H2Response:
+    """One response.  `error` is "" when it arrived whole."""
+
+    stream_id: int
+    status: int
+    headers: list[list[str]]     # in the order received, without ":status"
+    trailers: list[list[str]]
+    informational: list[int]     # statuses of the 1xx responses before it
+    body: list[u8]
+    complete: bool               # the server ended the stream
+    error: str
+    error_code: int              # HTTP/2 error code of a reset or GOAWAY, else -1
+    retryable: bool              # the server did not process the request
+
+    def __init__(self, stream_id: int) -> None:
+        self.stream_id = stream_id
+        self.status = 0
+        self.headers = []
+        self.trailers = []
+        self.informational = []
+        self.body = []
+        self.complete = False
+        self.error = ""
+        self.error_code = -1
+        self.retryable = False
+
+    def ok(self) -> bool:
+        return self.complete and self.error == ""
+
+    def header(self, name: str) -> str:
+        """The first value of a header (lower-case name), "" when absent."""
+        for h in self.headers:
+            if h[0] == name:
+                return h[1]
+        return ""
+
+
+class _Stream:
+    def __init__(self, stream_id: int, send_window: int, recv_window: int) -> None:
+        self.id = stream_id
+        self.send_window = send_window
+        self.recv_window = recv_window
+        self.unacked = 0
+        self.body: list[u8] = []       # request body still to send
+        self.sent = 0
+        self.local_closed = False
+        self.remote_closed = False
+        self.got_headers = False       # the final (non 1xx) HEADERS arrived
+        self.head_request = False
+        self.expected = -1             # content-length of the response
+        self.received = 0
+
+
+# ---- helpers -------------------------------------------------------------
+
+def _u32(data: list[int], pos: int) -> int:
+    return data[pos] * 16777216 + data[pos + 1] * 65536 + data[pos + 2] * 256 + data[pos + 3]
+
+
+def _put_u32(out: list[int], v: int) -> None:
+    out.append((v >> 24) & 0xff)
+    out.append((v >> 16) & 0xff)
+    out.append((v >> 8) & 0xff)
+    out.append(v & 0xff)
+
+
+def _digits(s: str) -> int:
+    """The value of a short run of digits, -1 for anything else."""
+    if len(s) == 0 or len(s) > 15:
+        return -1
+    v: int = 0
+    i: int = 0
+    while i < len(s):
+        d: int = ord(s[i]) - 48
+        if d < 0 or d > 9:
+            return -1
+        v = v * 10 + d
+        i = i + 1
+    return v
+
+
+def _visible(s: str) -> bool:
+    """No controls, no space, bytes only."""
+    i: int = 0
+    while i < len(s):
+        c: int = ord(s[i])
+        if c <= 32 or c == 127 or c > 255:
+            return False
+        i = i + 1
+    return True
+
+
+def _valid_name(s: str) -> bool:
+    """A lower-case field name (RFC 9113 §8.2.1)."""
+    if len(s) == 0:
+        return False
+    i: int = 0
+    while i < len(s):
+        c: int = ord(s[i])
+        if c <= 32 or c >= 127 or c == 58 or (c >= 65 and c <= 90):
+            return False
+        i = i + 1
+    return True
+
+
+def _valid_value(s: str) -> bool:
+    i: int = 0
+    while i < len(s):
+        c: int = ord(s[i])
+        if c == 0 or c == 10 or c == 13 or c > 255:
+            return False
+        i = i + 1
+    return True
+
+
+def _connection_specific(name: str) -> bool:
+    return name == "connection" or name == "proxy-connection" or name == "keep-alive" or name == "transfer-encoding" or name == "upgrade"
+
+
+def _effective_authority(authority: str, headers: list[list[str]]) -> str:
+    """A "host" header replaces the authority."""
+    host: str = authority
+    for h in headers:
+        name: str = h[0].lower()
+        if name == "host":
+            host = h[1]
+    return host
+
+
+def _check_order(order: str) -> None:
+    ok: bool = len(order) == 4 and "m" in order and "a" in order and "s" in order and "p" in order
+    if not ok:
+        raise ValueError("http2: pseudo_order must be the letters m, a, s and p")
+
+
+def _check_header(name: str, value: str) -> None:
+    if not _valid_name(name) or not _valid_value(value):
+        raise ValueError("http2: invalid header field: " + name)
+    if _connection_specific(name) or (name == "te" and value != "trailers"):
+        raise ValueError("http2: header not allowed in HTTP/2: " + name)
+
+
+def _check_target(method: str, scheme: str, host: str, path: str) -> None:
+    if method == "" or not _visible(method):
+        raise ValueError("http2: invalid method")
+    if method == "CONNECT":
+        raise ValueError("http2: CONNECT tunnels are not supported")
+    if not _visible(host) or not _visible(path) or not _visible(scheme):
+        raise ValueError("http2: invalid request target")
+    if scheme == "" or path == "":
+        raise ValueError("http2: scheme and path are required")
+
+
+def _check_request(method: str, scheme: str, authority: str, path: str, headers: list[list[str]]) -> None:
+    for h in headers:
+        name: str = h[0].lower()
+        _check_header(name, h[1])
+    host: str = _effective_authority(authority, headers)
+    _check_target(method, scheme, host, path)
+
+
+def _build_fields(order: str, split_cookies: bool, method: str, scheme: str, authority: str,
+                  path: str, headers: list[list[str]]) -> list[list[str]]:
+    """The field list of a checked request, pseudo-headers first in `order`."""
+    host: str = _effective_authority(authority, headers)
+    out: list[list[str]] = []
+    i: int = 0
+    while i < len(order):
+        c: str = order[i]
+        if c == "m":
+            out.append([":method", method])
+        elif c == "a" and host != "":
+            out.append([":authority", host])
+        elif c == "s":
+            out.append([":scheme", scheme])
+        elif c == "p":
+            out.append([":path", path])
+        i = i + 1
+    for h in headers:
+        name: str = h[0].lower()
+        value: str = h[1]
+        if name == "cookie" and split_cookies:
+            parts: list[str] = value.split("; ")
+            for part in parts:
+                out.append(["cookie", part])
+        elif name != "host":
+            out.append([name, value])
+    return out
+
+
+def _check_priority(depends_on: int, weight: int) -> None:
+    if depends_on < 0 or depends_on > _MAX_WINDOW or weight < 1 or weight > 256:
+        raise ValueError("http2: priority dependency or weight (1..256) out of range")
+
+
+def _check_wire(config: H2Config) -> None:
+    for pair in config.settings:
+        if len(pair) != 2:
+            raise ValueError("http2: a setting is [identifier, value]")
+    if len(config.headers_priority) != 0:
+        if len(config.headers_priority) != 3:
+            raise ValueError("http2: headers_priority is [depends on, weight, exclusive]")
+        _check_priority(config.headers_priority[0], config.headers_priority[1])
+    for p in config.priority_frames:
+        if len(p) != 4 or p[0] < 1:
+            raise ValueError("http2: a priority frame is [stream, depends on, weight, exclusive]")
+        _check_priority(p[1], p[2])
+
+
+def _check_config(config: H2Config) -> None:
+    _check_wire(config)
+    window: int = config.setting(4, _DEFAULT_WINDOW)
+    frame: int = config.setting(5, 16384)
+    if window < 0 or window > _MAX_WINDOW:
+        raise ValueError("http2: initial window out of range")
+    if config.window_increment < 0 or config.window_increment > _MAX_WINDOW - _DEFAULT_WINDOW:
+        raise ValueError("http2: window increment out of range")
+    if frame < 16384 or frame > 16777215:
+        raise ValueError("http2: max frame size out of range")
+    if config.first_stream_id < 1 or config.first_stream_id % 2 == 0:
+        raise ValueError("http2: the first stream id must be odd")
+    _check_order(config.pseudo_order)
+
+class H2Connection:
+    def __init__(self, config: H2Config) -> None:
+        """Queue the preface, SETTINGS, WINDOW_UPDATE and PRIORITY frames.
+        The configuration is copied; later changes to it have no effect."""
+        _check_config(config)
+        # configuration
+        self._pseudo_order: str = config.pseudo_order
+        self._split_cookies = config.split_cookies
+        self._priority: list[int] = []
+        for p in config.headers_priority:
+            self._priority.append(p)
+        self._max_block = config.max_header_block
+        self._max_continuations = config.max_continuations
+        self._max_body = config.max_body_size
+        self._max_idle = config.max_idle_frames
+        self._max_informational = config.max_informational
+        self._push_disabled = config.setting(2, 1) == 0
+        self._stream_window = config.setting(4, _DEFAULT_WINDOW)
+        self._max_recv_frame = config.setting(5, 16384)
+        self._conn_window = _DEFAULT_WINDOW + config.window_increment
+
+        # HPACK
+        self._enc: HpackEncoder = HpackEncoder()
+        self._enc.set_policy(config.hpack)
+        table: int = config.setting(1, 4096)
+        if table < 4096:
+            table = 4096
+        self._dec: HpackDecoder = HpackDecoder(table)
+        self._dec.set_max_list_size(config.setting(6, config.max_header_list_size))
+
+        # peer state
+        self.peer_max_frame = 16384
+        self.peer_initial_window = _DEFAULT_WINDOW
+        self.peer_max_streams = _MAX_WINDOW
+        self.peer_settings_received = False
+        self.settings_acked = False
+
+        # connection state
+        self.error = ""              # set once the connection is unusable
+        self.error_code = -1
+        self.goaway_received = False
+        self.goaway_code = -1
+        self.ping_acks = 0
+        self._send_window = _DEFAULT_WINDOW
+        self._recv_window = self._conn_window
+        self._unacked = 0
+        self._next_id = config.first_stream_id
+
+        self._idle = 0
+        self._streams: list[_Stream] = []
+        self._responses: list[H2Response] = []
+        self._in: list[int] = []
+        self._out: list[int] = []
+        # header block in progress (HEADERS or PUSH_PROMISE + CONTINUATION)
+        self._block: list[int] = []
+        self._block_stream = 0       # 0: none open
+        self._block_end_stream = False
+        self._block_push = 0         # promised stream, 0 for HEADERS
+        self._block_frames = 0
+
+        for i in range(len(_PREFACE)):
+            self._out.append(ord(_PREFACE[i]))
+        pairs: list[int] = encode_setting_pairs(config.settings)
+        self._send(FRAME_SETTINGS, 0, 0, pairs)
+        if config.window_increment > 0:
+            self._send_window_update(0, config.window_increment)
+        for pf in config.priority_frames:
+            body: list[int] = []
+            dep: int = pf[1]
+            if pf[3] != 0:
+                dep = dep + 0x80000000
+            _put_u32(body, dep)
+            body.append(pf[2] - 1)
+            self._send(FRAME_PRIORITY, 0, pf[0], body)
+
+    # ---- output -----------------------------------------------------------
+
+    def take_output(self) -> list[int]:
+        """The bytes to write to the server since the last call."""
+        out: list[int] = []
+        out.extend(self._out)
+        self._out = []
+        return out
+
+    def _send(self, ftype: int, flags: int, stream_id: int, payload: list[int]) -> None:
+        n: int = len(payload)
+        self._out.append((n >> 16) & 0xff)
+        self._out.append((n >> 8) & 0xff)
+        self._out.append(n & 0xff)
+        self._out.append(ftype)
+        self._out.append(flags)
+        _put_u32(self._out, stream_id)
+        self._out.extend(payload)
+
+    def _send_window_update(self, stream_id: int, increment: int) -> None:
+        body: list[int] = []
+        _put_u32(body, increment)
+        self._send(FRAME_WINDOW_UPDATE, 0, stream_id, body)
+
+    def _send_rst(self, stream_id: int, code: int) -> None:
+        body: list[int] = []
+        _put_u32(body, code)
+        self._send(FRAME_RST_STREAM, 0, stream_id, body)
+
+    def _send_goaway(self, code: int) -> None:
+        body: list[int] = []
+        _put_u32(body, 0)            # we accept no server streams
+        _put_u32(body, code)
+        self._send(FRAME_GOAWAY, 0, 0, body)
+
+    # ---- tables -----------------------------------------------------------
+
+    def _find(self, stream_id: int) -> int:
+        i: int = 0
+        while i < len(self._streams):
+            if self._streams[i].id == stream_id:
+                return i
+            i = i + 1
+        return -1
+
+    def _find_response(self, stream_id: int) -> int:
+        i: int = 0
+        while i < len(self._responses):
+            if self._responses[i].stream_id == stream_id:
+                return i
+            i = i + 1
+        return -1
+
+    def _drop(self, stream_id: int) -> None:
+        i: int = self._find(stream_id)
+        if i >= 0:
+            self._streams.pop(i)
+
+    def _set_error(self, stream_id: int, message: str, code: int, retryable: bool) -> None:
+        r: int = self._find_response(stream_id)
+        if r >= 0 and self._responses[r].error == "" and not self._responses[r].complete:
+            self._responses[r].error = message
+            self._responses[r].error_code = code
+            self._responses[r].retryable = retryable
+
+    def is_open(self, stream_id: int) -> bool:
+        """True while the stream still expects frames or has body to send."""
+        return self._find(stream_id) >= 0
+
+    def open_streams(self) -> int:
+        return len(self._streams)
+
+    def can_open(self) -> bool:
+        return self.error == "" and not self.goaway_received and len(self._streams) < self.peer_max_streams and self._next_id <= _MAX_WINDOW
+
+    def response_complete(self, stream_id: int) -> bool:
+        r: int = self._find_response(stream_id)
+        return r >= 0 and self._responses[r].complete
+
+    def take_response(self, stream_id: int) -> H2Response:
+        """Remove and return the response of a stream.  A stream still open is
+        cancelled.  Raises ValueError for an unknown or already taken stream."""
+        if self.is_open(stream_id):
+            self.cancel(stream_id)
+        r: int = self._find_response(stream_id)
+        if r < 0:
+            raise ValueError("http2: no response for stream " + str(stream_id))
+        return self._responses.pop(r)
+
+    def take_body(self, stream_id: int) -> list[u8]:
+        """The body bytes received since the last call (they leave the response)."""
+        r: int = self._find_response(stream_id)
+        if r < 0:
+            return []
+        out: list[u8] = []
+        out.extend(self._responses[r].body)
+        self._responses[r].body = []
+        return out
+
+    # ---- requests ---------------------------------------------------------
+
+    def send_request(self, method: str, scheme: str, authority: str, path: str,
+                     headers: list[list[str]], body: list[u8]) -> int:
+        """Queue a request and return its stream id.
+
+        `headers` are sent after the pseudo-headers in the order given (names are
+        lower-cased; "host" replaces the authority).  Raises ValueError for an
+        invalid request, or when no stream can be opened (see `can_open`).
+        """
+        self._check_open()
+        _check_request(method, scheme, authority, path, headers)
+        return self._open(method, scheme, authority, path, headers, body)
+
+    def _check_open(self) -> None:
+        if self.error != "":
+            raise ValueError("http2: connection failed: " + self.error)
+        if self.goaway_received:
+            raise ValueError("http2: the server sent GOAWAY")
+        if not self.can_open():
+            raise ValueError("http2: no free stream")
+
+    def _open(self, method: str, scheme: str, authority: str, path: str,
+              headers: list[list[str]], body: list[u8]) -> int:
+        fields: list[list[str]] = _build_fields(self._pseudo_order, self._split_cookies,
+                                                method, scheme, authority, path, headers)
+        block: list[int] = self._enc.encode(fields)
+        sid: int = self._next_id
+        self._next_id = sid + 2
+        s: _Stream = _Stream(sid, self.peer_initial_window, self._stream_window)
+        s.head_request = method == "HEAD"
+        for b in body:
+            s.body.append(b)
+
+        flags: int = 0
+        if len(body) == 0:
+            flags = FLAG_END_STREAM
+            s.local_closed = True
+
+        first: list[int] = []
+        if len(self._priority) == 3:
+            dep: int = self._priority[0]
+            if self._priority[2] != 0:
+                dep = dep + 0x80000000
+            _put_u32(first, dep)
+            first.append(self._priority[1] - 1)
+            flags = flags | FLAG_PRIORITY
+        room: int = self.peer_max_frame - len(first)
+        pos: int = 0
+        while pos < len(block) and pos < room:
+            first.append(block[pos])
+            pos = pos + 1
+        if pos >= len(block):
+            flags = flags | FLAG_END_HEADERS
+        self._send(FRAME_HEADERS, flags, sid, first)
+        while pos < len(block):
+            end: int = pos + self.peer_max_frame
+            more: int = 0
+            if end >= len(block):
+                end = len(block)
+                more = FLAG_END_HEADERS
+            part: list[int] = block[pos:end]
+            self._send(FRAME_CONTINUATION, more, sid, part)
+            pos = end
+
+        self._streams.append(s)
+        self._responses.append(H2Response(sid))
+        self._flush_bodies()
+        return sid
+
+    def _flush_bodies(self) -> None:
+        """Queue as much DATA as both flow-control windows allow."""
+        i: int = 0
+        while i < len(self._streams):
+            while not self._streams[i].local_closed:
+                left: int = len(self._streams[i].body) - self._streams[i].sent
+                n: int = left
+                if n > self.peer_max_frame:
+                    n = self.peer_max_frame
+                if n > self._streams[i].send_window:
+                    n = self._streams[i].send_window
+                if n > self._send_window:
+                    n = self._send_window
+                if n <= 0:
+                    break
+                start: int = self._streams[i].sent
+                chunk: list[int] = []
+                k: int = 0
+                while k < n:
+                    chunk.append(int(self._streams[i].body[start + k]))
+                    k = k + 1
+                flags: int = 0
+                if n == left:
+                    flags = FLAG_END_STREAM
+                    self._streams[i].local_closed = True
+                self._streams[i].sent = start + n
+                self._streams[i].send_window = self._streams[i].send_window - n
+                self._send_window = self._send_window - n
+                self._send(FRAME_DATA, flags, self._streams[i].id, chunk)
+                # credit for the WINDOW_UPDATEs this data earns
+                self._idle = self._idle - 4
+            if self._streams[i].local_closed and self._streams[i].remote_closed:
+                self._streams.pop(i)
+            else:
+                i = i + 1
+
+    def cancel(self, stream_id: int) -> None:
+        """Reset a stream with CANCEL."""
+        if self._find(stream_id) < 0:
+            return
+        self._set_error(stream_id, "cancelled", H2_CANCEL, False)
+        self._drop(stream_id)
+        if self.error == "":
+            self._send_rst(stream_id, H2_CANCEL)
+
+    def ping(self, data: list[int]) -> None:
+        """Send PING with 8 bytes; `ping_acks` counts the answers."""
+        if len(data) != 8:
+            raise ValueError("http2: PING carries 8 bytes")
+        body: list[int] = []
+        for b in data:
+            body.append(b & 0xff)
+        self._send(FRAME_PING, 0, 0, body)
+
+    def close(self) -> None:
+        """Queue GOAWAY(NO_ERROR); unfinished responses get an error."""
+        if self.error != "":
+            return
+        self._send_goaway(H2_NO_ERROR)
+        self._abort("connection closed by the client", H2_NO_ERROR)
+
+    def eof(self) -> None:
+        """Tell the connection that the transport ended."""
+        if self.error == "":
+            self._abort("connection closed by the server", -1)
+
+    def _abort(self, message: str, code: int) -> None:
+        self.error = message
+        self.error_code = code
+        for r in range(len(self._responses)):
+            if self._responses[r].error == "" and not self._responses[r].complete:
+                self._responses[r].error = message
+                self._responses[r].error_code = code
+        self._streams = []
+        self._in = []
+
+    def _fail(self, code: int, message: str) -> None:
+        """A connection error (RFC 9113 §5.4.1)."""
+        if self.error != "":
+            return
+        self._send_goaway(code)
+        self._abort("http2: " + message + " (" + h2_error_name(code) + ")", code)
+
+    def _stream_error(self, stream_id: int, code: int, message: str) -> None:
+        self._set_error(stream_id, "http2: " + message + " (" + h2_error_name(code) + ")", code, False)
+        self._drop(stream_id)
+        self._send_rst(stream_id, code)
+
+    # ---- input ------------------------------------------------------------
+
+    def feed(self, data: list[int]) -> None:
+        """Process bytes read from the server."""
+        if self.error != "":
+            return
+        self._in.extend(data)
+        pos: int = 0
+        while self.error == "" and len(self._in) - pos >= 9:
+            length: int = self._in[pos] * 65536 + self._in[pos + 1] * 256 + self._in[pos + 2]
+            if not self.peer_settings_received and (self._in[pos + 3] != FRAME_SETTINGS or (self._in[pos + 4] & 1) != 0):
+                self._fail(H2_PROTOCOL_ERROR, "the server preface is not SETTINGS; is this an HTTP/2 server?")
+                return
+            if length > self._max_recv_frame:
+                self._fail(H2_FRAME_SIZE_ERROR, "frame larger than allowed")
+                return
+            if len(self._in) - pos - 9 < length:
+                break
+            frame: Frame = decode_frame(self._in, pos)
+            pos = pos + 9 + length
+            self._frame(frame)
+        if self.error != "":
+            return
+        if pos > 0:
+            self._in = self._in[pos:]
+        self._flush_bodies()
+
+    def _count_idle(self) -> None:
+        self._idle = self._idle + 1
+        if self._idle > self._max_idle:
+            self._fail(H2_ENHANCE_YOUR_CALM, "too many control frames")
+
+    def _progress(self) -> None:
+        if self._idle > 0:
+            self._idle = 0
+
+    def _idle_stream(self, stream_id: int) -> bool:
+        """A stream that was never opened."""
+        return stream_id % 2 == 0 or stream_id >= self._next_id
+
+    def _frame(self, f: Frame) -> None:
+        if self._block_stream != 0:
+            if f.type != FRAME_CONTINUATION or f.stream_id != self._block_stream:
+                self._fail(H2_PROTOCOL_ERROR, "header block interrupted")
+                return
+            self._continuation(f)
+        elif f.type == FRAME_DATA:
+            self._data(f)
+        elif f.type == FRAME_HEADERS:
+            self._headers(f)
+        elif f.type == FRAME_SETTINGS:
+            self._on_settings(f)
+        elif f.type == FRAME_WINDOW_UPDATE:
+            self._window_update(f)
+        elif f.type == FRAME_PING:
+            self._on_ping(f)
+        elif f.type == FRAME_RST_STREAM:
+            self._on_rst(f)
+        elif f.type == FRAME_GOAWAY:
+            self._on_goaway(f)
+        elif f.type == FRAME_PUSH_PROMISE:
+            self._push_promise(f)
+        elif f.type == FRAME_CONTINUATION:
+            self._fail(H2_PROTOCOL_ERROR, "CONTINUATION without HEADERS")
+        elif f.type == FRAME_PRIORITY:
+            self._count_idle()
+            if f.stream_id == 0:
+                self._fail(H2_PROTOCOL_ERROR, "PRIORITY on stream 0")
+            elif len(f.payload) != 5:
+                self._fail(H2_FRAME_SIZE_ERROR, "PRIORITY length")
+        else:
+            self._count_idle()          # unknown types are ignored
+
+    def _unpad(self, f: Frame, skip: int) -> list[int]:
+        """The content of a frame without padding and `skip` leading bytes."""
+        start: int = 0
+        end: int = len(f.payload)
+        if (f.flags & FLAG_PADDED) != 0:
+            if end < 1 or f.payload[0] >= end:
+                self._fail(H2_PROTOCOL_ERROR, "bad padding")
+                return []
+            start = 1
+            end = end - f.payload[0]
+        start = start + skip
+        if start > end:
+            self._fail(H2_FRAME_SIZE_ERROR, "frame too short")
+            return []
+        return f.payload[start:end]
+
+    def _data(self, f: Frame) -> None:
+        sid: int = f.stream_id
+        if sid == 0 or self._idle_stream(sid):
+            self._fail(H2_PROTOCOL_ERROR, "DATA on a stream that is not open")
+            return
+        data: list[int] = self._unpad(f, 0)
+        if self.error != "":
+            return
+        n: int = len(f.payload)         # padding counts for flow control
+        if n > self._recv_window:
+            self._fail(H2_FLOW_CONTROL_ERROR, "connection window exceeded")
+            return
+        self._recv_window = self._recv_window - n
+        self._unacked = self._unacked + n
+        if self._unacked >= self._conn_window // 2:
+            self._send_window_update(0, self._unacked)
+            self._recv_window = self._recv_window + self._unacked
+            self._unacked = 0
+
+        i: int = self._find(sid)
+        end: bool = (f.flags & FLAG_END_STREAM) != 0
+        if len(data) == 0 and not end:
+            self._count_idle()
+        if i < 0:
+            return                      # reset earlier: frames in flight
+        if len(data) > 0:
+            self._progress()
+        if self._streams[i].remote_closed:
+            self._stream_error(sid, H2_STREAM_CLOSED, "DATA after END_STREAM")
+            return
+        if not self._streams[i].got_headers:
+            self._stream_error(sid, H2_PROTOCOL_ERROR, "DATA before the response headers")
+            return
+        # Until our SETTINGS are acknowledged the server may still assume 65535.
+        slack: int = 0
+        if not self.settings_acked and self._stream_window < _DEFAULT_WINDOW:
+            slack = _DEFAULT_WINDOW - self._stream_window
+        if n > self._streams[i].recv_window + slack:
+            self._stream_error(sid, H2_FLOW_CONTROL_ERROR, "stream window exceeded")
+            return
+        self._streams[i].recv_window = self._streams[i].recv_window - n
+        self._streams[i].unacked = self._streams[i].unacked + n
+        self._streams[i].received = self._streams[i].received + len(data)
+        if self._streams[i].received > self._max_body:
+            self._stream_error(sid, H2_CANCEL, "response body too large")
+            return
+        r: int = self._find_response(sid)
+        if r >= 0:
+            for b in data:
+                self._responses[r].body.append(u8(b))
+        if end:
+            self._end_remote(sid)
+        elif self._streams[i].unacked > 0 and self._streams[i].unacked >= self._stream_window // 2:
+            add: int = self._streams[i].unacked
+            self._send_window_update(sid, add)
+            self._streams[i].recv_window = self._streams[i].recv_window + add
+            self._streams[i].unacked = 0
+
+    def _end_remote(self, sid: int) -> None:
+        """The server sent END_STREAM."""
+        i: int = self._find(sid)
+        if i < 0:
+            return
+        self._streams[i].remote_closed = True
+        expected: int = self._streams[i].expected
+        if expected >= 0 and expected != self._streams[i].received:
+            self._stream_error(sid, H2_PROTOCOL_ERROR, "body does not match content-length")
+            return
+        r: int = self._find_response(sid)
+        if r >= 0:
+            self._responses[r].complete = True
+        if self._streams[i].local_closed:
+            self._streams.pop(i)
+
+    def _headers(self, f: Frame) -> None:
+        sid: int = f.stream_id
+        if sid == 0 or self._idle_stream(sid):
+            self._fail(H2_PROTOCOL_ERROR, "HEADERS on a stream that is not open")
+            return
+        skip: int = 0
+        if (f.flags & FLAG_PRIORITY) != 0:
+            skip = 5
+        fragment: list[int] = self._unpad(f, skip)
+        if self.error != "":
+            return
+        self._block = []
+        self._block_stream = sid
+        self._block_push = 0
+        self._block_end_stream = (f.flags & FLAG_END_STREAM) != 0
+        self._block_frames = 0
+        self._add_fragment(fragment, f.flags)
+
+    def _push_promise(self, f: Frame) -> None:
+        self._count_idle()
+        if self._push_disabled:
+            self._fail(H2_PROTOCOL_ERROR, "PUSH_PROMISE although push is disabled")
+            return
+        if f.stream_id == 0 or self._idle_stream(f.stream_id):
+            self._fail(H2_PROTOCOL_ERROR, "PUSH_PROMISE on a stream that is not open")
+            return
+        body: list[int] = self._unpad(f, 0)
+        if self.error != "":
+            return
+        if len(body) < 4:
+            self._fail(H2_FRAME_SIZE_ERROR, "PUSH_PROMISE too short")
+            return
+        promised: int = _u32(body, 0) & _MAX_WINDOW
+        if promised == 0 or promised % 2 != 0:
+            self._fail(H2_PROTOCOL_ERROR, "invalid promised stream")
+            return
+        self._block = []
+        self._block_stream = f.stream_id
+        self._block_push = promised
+        self._block_end_stream = False
+        self._block_frames = 0
+        fragment: list[int] = body[4:]
+        self._add_fragment(fragment, f.flags)
+
+    def _continuation(self, f: Frame) -> None:
+        self._block_frames = self._block_frames + 1
+        if self._block_frames > self._max_continuations:
+            self._fail(H2_ENHANCE_YOUR_CALM, "too many CONTINUATION frames")
+            return
+        self._add_fragment(f.payload, f.flags)
+
+    def _add_fragment(self, fragment: list[int], flags: int) -> None:
+        if len(self._block) + len(fragment) > self._max_block:
+            self._fail(H2_ENHANCE_YOUR_CALM, "header block too large")
+            return
+        self._block.extend(fragment)
+        if (flags & FLAG_END_HEADERS) == 0:
+            return
+        sid: int = self._block_stream
+        self._block_stream = 0
+        # Every block is decoded, wanted or not: the dynamic table depends on it.
+        fields: list[list[str]] = self._decode_block()
+        if self.error != "":
+            return
+        self._block = []
+        if self._block_push != 0:
+            self._send_rst(self._block_push, H2_CANCEL)
+            return
+        i: int = self._find(sid)
+        if i < 0:
+            self._count_idle()
+            return
+        self._progress()
+        if self._streams[i].remote_closed:
+            self._stream_error(sid, H2_STREAM_CLOSED, "HEADERS after END_STREAM")
+        elif self._streams[i].got_headers:
+            self._trailers(sid, fields)
+        else:
+            self._response_headers(sid, fields)
+
+    def _decode_block(self) -> list[list[str]]:
+        try:
+            return self._dec.decode(self._block)
+        except ValueError as e:
+            self._hpack_failed(str(e))
+        return []
+
+    def _hpack_failed(self, message: str) -> None:
+        if message == "hpack: header list too large":
+            self._fail(H2_ENHANCE_YOUR_CALM, message)
+        else:
+            self._fail(H2_COMPRESSION_ERROR, message)
+
+    def _field_problem(self, name: str, value: str) -> str:
+        if not _valid_name(name) or not _valid_value(value):
+            return "invalid response header"
+        if _connection_specific(name):
+            return "connection-specific response header"
+        return ""
+
+    def _response_headers(self, sid: int, fields: list[list[str]]) -> None:
+        status: int = -1
+        if len(fields) > 0 and fields[0][0] == ":status" and len(fields[0][1]) == 3:
+            status = _digits(fields[0][1])
+        if status < 100 or status == 101:
+            self._stream_error(sid, H2_PROTOCOL_ERROR, "missing or invalid :status")
+            return
+        headers: list[list[str]] = []
+        length: int = -1
+        k: int = 1
+        while k < len(fields):
+            name: str = fields[k][0]
+            value: str = fields[k][1]
+            problem: str = self._field_problem(name, value)
+            if name == "content-length" and problem == "":
+                v: int = _digits(value)
+                if v < 0 or (length >= 0 and v != length):
+                    problem = "invalid content-length"
+                length = v
+            if problem != "":
+                self._stream_error(sid, H2_PROTOCOL_ERROR, problem)
+                return
+            headers.append([name, value])
+            k = k + 1
+        r: int = self._find_response(sid)
+        i: int = self._find(sid)
+        if r < 0 or i < 0:
+            return
+        if status < 200:
+            if self._block_end_stream or len(self._responses[r].informational) >= self._max_informational:
+                self._stream_error(sid, H2_PROTOCOL_ERROR, "bad informational response")
+                return
+            self._responses[r].informational.append(status)
+            return
+        self._streams[i].got_headers = True
+        if not self._streams[i].head_request and status != 204 and status != 304:
+            self._streams[i].expected = length
+        self._responses[r].status = status
+        self._responses[r].headers = headers
+        if self._block_end_stream:
+            self._end_remote(sid)
+
+    def _trailers(self, sid: int, fields: list[list[str]]) -> None:
+        if not self._block_end_stream:
+            self._stream_error(sid, H2_PROTOCOL_ERROR, "trailers without END_STREAM")
+            return
+        trailers: list[list[str]] = []
+        for f in fields:
+            problem: str = self._field_problem(f[0], f[1])
+            if problem != "":
+                self._stream_error(sid, H2_PROTOCOL_ERROR, problem)
+                return
+            trailers.append([f[0], f[1]])
+        r: int = self._find_response(sid)
+        if r >= 0:
+            self._responses[r].trailers = trailers
+        self._end_remote(sid)
+
+    def _on_settings(self, f: Frame) -> None:
+        if f.stream_id != 0:
+            self._fail(H2_PROTOCOL_ERROR, "SETTINGS on a stream")
+            return
+        if (f.flags & 1) != 0:
+            if len(f.payload) != 0:
+                self._fail(H2_FRAME_SIZE_ERROR, "SETTINGS ACK with a payload")
+            self.settings_acked = True
+            return
+        self._count_idle()
+        if len(f.payload) % 6 != 0:
+            self._fail(H2_FRAME_SIZE_ERROR, "SETTINGS length")
+            return
+        p: int = 0
+        while p < len(f.payload) and self.error == "":
+            ident: int = f.payload[p] * 256 + f.payload[p + 1]
+            value: int = _u32(f.payload, p + 2)
+            p = p + 6
+            if ident == 1:
+                size: int = value
+                if size > 4096:
+                    size = 4096
+                self._enc.set_max_table_size(size)
+            elif ident == 2:
+                if value != 0:
+                    self._fail(H2_PROTOCOL_ERROR, "a server may not enable push")
+            elif ident == 3:
+                self.peer_max_streams = value
+            elif ident == 4:
+                if value > _MAX_WINDOW:
+                    self._fail(H2_FLOW_CONTROL_ERROR, "initial window too large")
+                    return
+                delta: int = value - self.peer_initial_window
+                self.peer_initial_window = value
+                for i in range(len(self._streams)):
+                    self._streams[i].send_window = self._streams[i].send_window + delta
+                    if self._streams[i].send_window > _MAX_WINDOW:
+                        self._fail(H2_FLOW_CONTROL_ERROR, "stream window overflow")
+                        return
+            elif ident == 5:
+                if value < 16384 or value > 16777215:
+                    self._fail(H2_PROTOCOL_ERROR, "invalid max frame size")
+                    return
+                self.peer_max_frame = value
+        if self.error != "":
+            return
+        self.peer_settings_received = True
+        self._send(FRAME_SETTINGS, 1, 0, [])
+
+    def _window_update(self, f: Frame) -> None:
+        self._count_idle()
+        if len(f.payload) != 4:
+            self._fail(H2_FRAME_SIZE_ERROR, "WINDOW_UPDATE length")
+            return
+        add: int = _u32(f.payload, 0) & _MAX_WINDOW
+        sid: int = f.stream_id
+        if sid == 0:
+            if add == 0 or self._send_window + add > _MAX_WINDOW:
+                self._fail(H2_FLOW_CONTROL_ERROR if add != 0 else H2_PROTOCOL_ERROR, "bad connection WINDOW_UPDATE")
+                return
+            self._send_window = self._send_window + add
+            return
+        if self._idle_stream(sid):
+            self._fail(H2_PROTOCOL_ERROR, "WINDOW_UPDATE on a stream that is not open")
+            return
+        i: int = self._find(sid)
+        if i < 0:
+            return
+        if add == 0:
+            self._stream_error(sid, H2_PROTOCOL_ERROR, "zero WINDOW_UPDATE")
+        elif self._streams[i].send_window + add > _MAX_WINDOW:
+            self._stream_error(sid, H2_FLOW_CONTROL_ERROR, "stream window overflow")
+        else:
+            self._streams[i].send_window = self._streams[i].send_window + add
+
+    def _on_ping(self, f: Frame) -> None:
+        if f.stream_id != 0:
+            self._fail(H2_PROTOCOL_ERROR, "PING on a stream")
+        elif len(f.payload) != 8:
+            self._fail(H2_FRAME_SIZE_ERROR, "PING length")
+        elif (f.flags & 1) != 0:
+            self.ping_acks = self.ping_acks + 1
+        else:
+            self._count_idle()
+            if self.error == "":
+                echo: list[int] = f.payload[0:8]
+                self._send(FRAME_PING, 1, 0, echo)
+
+    def _on_rst(self, f: Frame) -> None:
+        self._count_idle()
+        sid: int = f.stream_id
+        if len(f.payload) != 4:
+            self._fail(H2_FRAME_SIZE_ERROR, "RST_STREAM length")
+            return
+        if sid == 0 or self._idle_stream(sid):
+            self._fail(H2_PROTOCOL_ERROR, "RST_STREAM on a stream that is not open")
+            return
+        code: int = _u32(f.payload, 0)
+        # After a whole response, a reset only stops the upload (§8.1).
+        self._set_error(sid, "http2: stream reset by the server (" + h2_error_name(code) + ")", code, code == H2_REFUSED_STREAM)
+        self._drop(sid)
+
+    def _on_goaway(self, f: Frame) -> None:
+        if f.stream_id != 0:
+            self._fail(H2_PROTOCOL_ERROR, "GOAWAY on a stream")
+            return
+        if len(f.payload) < 8:
+            self._fail(H2_FRAME_SIZE_ERROR, "GOAWAY length")
+            return
+        last: int = _u32(f.payload, 0) & _MAX_WINDOW
+        code: int = _u32(f.payload, 4)
+        self.goaway_received = True
+        self.goaway_code = code
+        i: int = 0
+        while i < len(self._streams):
+            sid: int = self._streams[i].id
+            if sid > last:
+                self._set_error(sid, "http2: refused by GOAWAY (" + h2_error_name(code) + ")", code, True)
+                self._streams.pop(i)
+            else:
+                i = i + 1
+        if code != H2_NO_ERROR:
+            self._abort("http2: GOAWAY from the server (" + h2_error_name(code) + ")", code)
