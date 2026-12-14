@@ -1,0 +1,70 @@
+# HPACK header compression
+
+HPACK (RFC 7541) turns a header list into a header block. A header list is a `list[list[str]]` of `[name, value]` pairs.
+
+```
+HpackEncoder(max_table_size: int = 4096)
+HpackEncoder.encode(headers: list[list[str]]) -> list[int]
+HpackDecoder(max_table_size: int = 4096)
+HpackDecoder.decode(data: list[int]) -> list[list[str]]
+```
+
+## One encoder and one decoder per connection
+
+Both keep a dynamic table that changes with every block. Use one encoder for all the blocks you send on a connection and one decoder for all the blocks you receive, and process blocks in the order they travel.
+
+```tigr
+from http2 import HpackEncoder, HpackDecoder
+
+def main() -> None:
+    encoder: HpackEncoder = HpackEncoder()
+    decoder: HpackDecoder = HpackDecoder()
+
+    headers: list[list[str]] = [["x-request-id", "abc"]]
+    first: list[int] = encoder.encode(headers)
+    second: list[int] = encoder.encode(headers)
+    print(len(first))    # 18
+    print(len(second))    # 1, an index into the dynamic table
+
+    one: list[list[str]] = decoder.decode(first)
+    print(one[0][1])    # abc
+    two: list[list[str]] = decoder.decode(second)
+    print(two[0][1])    # abc
+
+main()
+```
+
+## What the encoder emits
+
+- A header found in the static or dynamic table with the same name and value becomes an index.
+- Every other header is a literal with incremental indexing, so it is added to the dynamic table. This includes values such as `authorization` and `cookie`; there is no never-indexed option.
+- Strings are never Huffman coded.
+- No dynamic table size update is emitted.
+
+## What the decoder accepts
+
+Indexed fields, all three literal forms, Huffman-coded strings and dynamic table size updates.
+
+```tigr
+from http2 import HpackDecoder
+
+def main() -> None:
+    # RFC 7541 appendix C.4.1, a request with a Huffman-coded :authority
+    block: list[int] = [0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
+    decoder: HpackDecoder = HpackDecoder()
+    headers: list[list[str]] = decoder.decode(block)
+    for header in headers:
+        print(header[0] + " " + header[1])
+
+main()
+```
+
+An index that does not exist raises `ValueError`. Other malformed input is not handled safely, see [Limitations](limitations.md).
+
+## Table size
+
+Give `HpackDecoder` the `header_table_size` you announce in your [SETTINGS](settings.md), and `HpackEncoder` a size no larger than the one your peer announced. The size cannot be changed after construction.
+
+## Characters
+
+Each character becomes one value equal to its code point. Use characters U+0000 to U+00FF only: a higher code point produces a value above 255, which is not a byte. The decoder likewise turns each byte into one character and does not decode UTF-8.
