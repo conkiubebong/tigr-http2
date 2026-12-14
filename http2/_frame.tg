@@ -48,8 +48,13 @@ class Frame:
 # ---- encode --------------------------------------------------------------
 
 def encode_frame(frame: Frame) -> list[int]:
-    """Encode one frame: 9-byte header followed by payload."""
+    """Encode one frame: 9-byte header followed by payload.
+
+    Raises ValueError if the payload does not fit the 24-bit length field.
+    """
     n: int = len(frame.payload)
+    if n > 0xffffff:
+        raise ValueError("http2: frame payload too large")
     out: list[int] = []
     # 24-bit payload length, big-endian
     out.append((n >> 16) & 0xff)
@@ -75,8 +80,10 @@ def decode_frame(data: list[int], offset: int) -> Frame:
     """Parse one frame from data starting at byte offset.
 
     Returns a Frame whose payload is a copy of the payload bytes.
-    Raises ValueError if data is too short.
+    Raises ValueError if data is too short or offset is negative.
     """
+    if offset < 0:
+        raise ValueError("http2: negative frame offset")
     if len(data) - offset < 9:
         raise ValueError("http2: frame header truncated")
     # 24-bit payload length

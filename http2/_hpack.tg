@@ -13,6 +13,8 @@ Decoder:
   - Handles Huffman-encoded strings (H=1) using the full RFC 7541 Appendix B
     code table.
   - Handles dynamic table size update instructions (§6.3).
+  - Raises ValueError for truncated blocks, oversized integers, values that
+    are not bytes and table size updates above the configured size.
 """
 
 
@@ -220,20 +222,52 @@ def _encode_int(out: list[int], prefix_bits: int, prefix_flags: int, value: int)
         out.append(value)
 
 
+def _byte_at(data: list[int], pos: int) -> int:
+    """Return data[pos], or raise ValueError past the end of the block.
+
+    Indexing past the end of a list traps and cannot be caught.
+    """
+    if pos >= len(data):
+        raise ValueError("hpack: truncated header block")
+    return data[pos]
+
+
+def _check_length(data: list[int], pos: int, length: int) -> None:
+    """Raise ValueError unless `length` values are left at data[pos:]."""
+    if length > len(data) - pos:
+        raise ValueError("hpack: truncated header block")
+
+
+def _check_bytes(data: list[int]) -> None:
+    """Raise ValueError unless every value is in 0..255."""
+    for b in data:
+        if b < 0 or b > 0xff:
+            raise ValueError("hpack: value is not a byte")
+
+
+def _check_table_size(new_max: int, limit: int) -> None:
+    """RFC 7541 §6.3: an update above the configured size is an error."""
+    if new_max > limit:
+        raise ValueError("hpack: table size update above the limit")
+
+
 def _decode_int(data: list[int], pos: int, prefix_bits: int) -> list[int]:
     """Decode an HPACK integer starting at data[pos] with an N-bit prefix.
 
     Returns [value, new_pos].
     """
     max_pref: int = (1 << prefix_bits) - 1
-    value: int = data[pos] & max_pref
+    value: int = _byte_at(data, pos) & max_pref
     pos = pos + 1
     if value < max_pref:
         return [value, pos]
     m: int = 0
     while True:
-        b: int = data[pos]
+        b: int = _byte_at(data, pos)
         pos = pos + 1
+        if m > 28:
+            # five continuation bytes already cover any 32-bit value
+            raise ValueError("hpack: integer too large")
         value = value + ((b & 0x7f) << m)
         m = m + 7
         if (b & 0x80) == 0:
@@ -288,6 +322,16 @@ def _huffman_decode(data: list[int], byte_start: int, byte_len: int) -> str:
     return result
 
 
+def _check_chars(s: str) -> None:
+    """Raise ValueError unless every character of s fits in one byte."""
+    n: int = len(s)
+    i: int = 0
+    while i < n:
+        if ord(s[i]) > 0xff:
+            raise ValueError("hpack: character above U+00FF")
+        i = i + 1
+
+
 def _encode_str_literal(out: list[int], s: str) -> None:
     """Encode a string as a literal (H=0) HPACK string."""
     n: int = len(s)
@@ -301,17 +345,18 @@ def _encode_str_literal(out: list[int], s: str) -> None:
 def _decode_str(data: list[int], pos: int) -> list[int]:
     """Decode an HPACK string starting at data[pos].
 
-    Returns a list[int] [byte0, byte1, ..., byteN, new_pos_hi, new_pos_lo]
-    where the last two elements encode the new position (new_pos = new_pos_hi*256
-    + new_pos_lo).  The string is recovered by chr()-ing bytes 0..N-1.
+    Returns a list[int] [byte0, byte1, ..., byteN, new_pos] where the last
+    element is the new position.  The string is recovered by chr()-ing
+    bytes 0..N-1.
 
     This encoding avoids mixed-type returns.  Callers use _str_result_text
     and _str_result_pos to unpack.
     """
-    huffman: int = (data[pos] >> 7) & 1
+    huffman: int = (_byte_at(data, pos) >> 7) & 1
     ri: list[int] = _decode_int(data, pos, 7)
     length: int = ri[0]
     pos = ri[1]
+    _check_length(data, pos, length)
     char_bytes: list[int] = []
     if huffman == 1:
         text: str = _huffman_decode(data, pos, length)
@@ -325,14 +370,13 @@ def _decode_str(data: list[int], pos: int) -> list[int]:
             char_bytes.append(data[pos + i])
             i = i + 1
     new_pos: int = pos + length
-    char_bytes.append((new_pos >> 8) & 0xff)
-    char_bytes.append(new_pos & 0xff)
+    char_bytes.append(new_pos)
     return char_bytes
 
 
 def _str_result_text(r: list[int]) -> str:
     """Recover the string from the result of _decode_str."""
-    n: int = len(r) - 2
+    n: int = len(r) - 1
     s: str = ""
     i: int = 0
     while i < n:
@@ -343,8 +387,7 @@ def _str_result_text(r: list[int]) -> str:
 
 def _str_result_pos(r: list[int]) -> int:
     """Recover the new byte position from the result of _decode_str."""
-    n: int = len(r)
-    return r[n - 2] * 256 + r[n - 1]
+    return r[len(r) - 1]
 
 
 # =========================================================================
@@ -434,7 +477,18 @@ class HpackEncoder:
         self._max_size = max_table_size
 
     def encode(self, headers: list[list[str]]) -> list[int]:
-        """Encode a list of [name, value] pairs into HPACK bytes."""
+        """Encode a list of [name, value] pairs into HPACK bytes.
+
+        Raises ValueError, leaving the dynamic table unchanged, if a name or
+        value has a character above U+00FF.
+        """
+        # Check everything first: a refused list must not change the table.
+        j: int = 0
+        while j < len(headers):
+            _check_chars(headers[j][0])
+            _check_chars(headers[j][1])
+            j = j + 1
+
         out: list[int] = []
         dyn_size_ref: list[int] = [self._dyn_size]
 
@@ -474,15 +528,22 @@ class HpackEncoder:
 class HpackDecoder:
     _dyn: list[list[str]]
     _dyn_size: int
-    _max_size: int
+    _max_size: int      # current size, as last set by the peer
+    _size_limit: int    # configured size, the most the peer may set
 
     def __init__(self, max_table_size: int = 4096) -> None:
         self._dyn = []
         self._dyn_size = 0
         self._max_size = max_table_size
+        self._size_limit = max_table_size
 
     def decode(self, data: list[int]) -> list[list[str]]:
-        """Decode HPACK bytes into a list of [name, value] pairs."""
+        """Decode HPACK bytes into a list of [name, value] pairs.
+
+        Raises ValueError for a malformed block. The table may then be partly
+        updated, so treat the error as fatal for the connection.
+        """
+        _check_bytes(data)
         headers: list[list[str]] = []
         pos: int = 0
         n: int = len(data)
@@ -516,14 +577,18 @@ class HpackDecoder:
                 pos = _str_result_pos(vr)
                 headers.append([name, value])
                 _dyn_add(self._dyn, dyn_size_ref, self._max_size, name, value)
+                # Saved at once: a later error must not leave the size stale.
+                self._dyn_size = dyn_size_ref[0]
 
             elif (first & 0xe0) == 0x20:
                 # §6.3 Dynamic Table Size Update (001XXXXX)
                 ri = _decode_int(data, pos, 5)
                 new_max: int = ri[0]
                 pos = ri[1]
-                if new_max <= self._max_size:
-                    _dyn_evict(self._dyn, dyn_size_ref, new_max)
+                _check_table_size(new_max, self._size_limit)
+                self._max_size = new_max
+                _dyn_evict(self._dyn, dyn_size_ref, new_max)
+                self._dyn_size = dyn_size_ref[0]
 
             else:
                 # §6.2.2 Literal without indexing (0000XXXX)
@@ -545,5 +610,4 @@ class HpackDecoder:
                 headers.append([name, value])
                 # No dynamic table insertion
 
-        self._dyn_size = dyn_size_ref[0]
         return headers

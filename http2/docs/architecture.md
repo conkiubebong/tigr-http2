@@ -18,4 +18,4 @@ The tests are in the repository, not in the installed package. Run them from the
 daomai run --strict --path . tests/test_http2.tg
 ```
 
-They cover frame round trips, HPACK round trips and static table indexing, SETTINGS payloads and HPACK integer coding.
+They cover frame round trips, HPACK round trips and static table indexing, SETTINGS payloads, HPACK integer coding, malformed and truncated header blocks, large blocks, table size updates, characters above U+00FF and frame limits.

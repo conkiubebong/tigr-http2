@@ -319,6 +319,124 @@ def test_integer_encoding(t: Tally) -> None:
 
 
 # =========================================================================
+# 6. Regressions: untrusted input, large blocks, table size, characters
+# =========================================================================
+
+def decode_error(data: list[int]) -> str:
+    """Return the ValueError text for a block, or "" if it decodes."""
+    dec: HpackDecoder = HpackDecoder()
+    try:
+        dec.decode(data)
+    except ValueError as e:
+        return str(e)
+    return ""
+
+def encode_fails(enc: HpackEncoder, headers: list[list[str]]) -> bool:
+    try:
+        enc.encode(headers)
+    except ValueError:
+        return True
+    return False
+
+def decode_fails(dec: HpackDecoder, data: list[int]) -> bool:
+    try:
+        dec.decode(data)
+    except ValueError:
+        return True
+    return False
+
+def repeat_str(ch: str, n: int) -> str:
+    s: str = ""
+    while len(s) < n:
+        s = s + ch
+    return s
+
+def test_truncated_blocks(t: Tally) -> None:
+    truncated: str = "hpack: truncated header block"
+    # integer continuation missing, for every representation
+    check_eq_str(t, "trunc indexed int",       decode_error([0xff]), truncated)
+    check_eq_str(t, "trunc indexed int 2",     decode_error([0xff, 0x80]), truncated)
+    check_eq_str(t, "trunc incremental int",   decode_error([0x7f]), truncated)
+    check_eq_str(t, "trunc size update int",   decode_error([0x3f]), truncated)
+    check_eq_str(t, "trunc literal int",       decode_error([0x0f]), truncated)
+    # strings missing or short
+    check_eq_str(t, "trunc no name",           decode_error([0x40]), truncated)
+    check_eq_str(t, "trunc no value",          decode_error([0x41]), truncated)
+    check_eq_str(t, "trunc short value",       decode_error([0x41, 0x05, 0x61]), truncated)
+    check_eq_str(t, "trunc short huffman",     decode_error([0x41, 0x85, 0xff]), truncated)
+    check_eq_str(t, "trunc string length int", decode_error([0x41, 0x7f]), truncated)
+    check_eq_str(t, "trunc short name",        decode_error([0x00, 0x03, 0x61]), truncated)
+    check_eq_str(t, "trunc never indexed",     decode_error([0x10, 0x01, 0x61]), truncated)
+    # oversized integer
+    check_eq_str(t, "huge integer",
+                 decode_error([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]),
+                 "hpack: integer too large")
+    # values that are not bytes
+    check_eq_str(t, "byte above 255",  decode_error([0x41, 0x01, 256]), "hpack: value is not a byte")
+    check_eq_str(t, "negative byte",   decode_error([0x41, 0x01, -1]), "hpack: value is not a byte")
+
+def test_large_block(t: Tally) -> None:
+    enc: HpackEncoder = HpackEncoder()
+    dec: HpackDecoder = HpackDecoder()
+    big: str = repeat_str("a", 70000)
+    block: list[int] = enc.encode([["x-big", big], ["x-after", "ok"]])
+    check(t, "large block size", len(block) > 65535)
+    out: list[list[str]] = dec.decode(block)
+    check_eq_int(t, "large block header count", len(out), 2)
+    check_eq_int(t, "large block value length", len(out[0][1]), 70000)
+    check(t, "large block value", out[0][1] == big)
+    check_eq_str(t, "large block next name",  out[1][0], "x-after")
+    check_eq_str(t, "large block next value", out[1][1], "ok")
+
+def test_table_size(t: Tally) -> None:
+    dec: HpackDecoder = HpackDecoder()
+    # size update to 0, then a later block adds an entry and refers to it
+    check_eq_int(t, "size update alone", len(dec.decode([0x20])), 0)
+    check_eq_int(t, "literal after size 0", len(dec.decode([0x40, 0x01, 0x61, 0x01, 0x62])), 1)
+    check(t, "smaller size is remembered", decode_fails(dec, [0xbe]))
+    # raising it again, up to the configured size, is allowed
+    dec2: HpackDecoder = HpackDecoder()
+    dec2.decode([0x20])
+    dec2.decode([0x3f, 0xe1, 0x1f])          # size update to 4096
+    dec2.decode([0x40, 0x01, 0x61, 0x01, 0x62])
+    again: list[list[str]] = dec2.decode([0xbe])
+    check_eq_str(t, "size restored", again[0][1], "b")
+    check_eq_str(t, "size update above configured",
+                 decode_error([0x3f, 0xe2, 0x1f]),   # 4097
+                 "hpack: table size update above the limit")
+
+def test_characters(t: Tally) -> None:
+    enc: HpackEncoder = HpackEncoder()
+    dec: HpackDecoder = HpackDecoder()
+    check(t, "value above U+00FF", encode_fails(enc, [["x-a", "1"], ["x-b", chr(0x100)]]))
+    check(t, "name above U+00FF",  encode_fails(enc, [[chr(0x20ac), "1"]]))
+    # a refused list must leave the dynamic table untouched
+    out: list[list[str]] = dec.decode(enc.encode([["x-a", "1"]]))
+    check_eq_str(t, "table untouched after refusal", out[0][1], "1")
+    high: list[list[str]] = dec.decode(enc.encode([["x-c", chr(0xff)]]))
+    check_eq_str(t, "U+00FF still works", high[0][1], chr(0xff))
+
+def test_frame_limits(t: Tally) -> None:
+    failed: bool = False
+    try:
+        decode_frame([0, 0, 0, 0, 0, 0, 0, 0, 0], -20)
+    except ValueError:
+        failed = True
+    check(t, "negative frame offset", failed)
+    payload: list[int] = []
+    i: int = 0
+    while i < 16777216:
+        payload.append(0)
+        i = i + 1
+    failed = False
+    try:
+        encode_frame(Frame(FRAME_DATA, 0, 1, payload))
+    except ValueError:
+        failed = True
+    check(t, "oversized frame payload", failed)
+
+
+# =========================================================================
 # main — Tally is local, no module-level owned value → raise is safe
 # =========================================================================
 
@@ -329,6 +447,11 @@ def main() -> None:
     test_hpack_static_table(t)
     test_settings(t)
     test_integer_encoding(t)
+    test_truncated_blocks(t)
+    test_large_block(t)
+    test_table_size(t)
+    test_characters(t)
+    test_frame_limits(t)
     print("http2 tests: " + str(t.checks) + " checks, " + str(t.failures) + " failures")
     # assert terminates the program without triggering E0390 (unlike raise)
     assert t.failures == 0

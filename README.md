@@ -28,7 +28,7 @@ main()
 
 Bytes are a `list[int]` with values 0 to 255.
 
-Do not decode header blocks from an untrusted peer without reading [Limitations](http2/docs/limitations.md): a truncated block stops the program.
+Before decoding header blocks from an untrusted peer, read [Limitations](http2/docs/limitations.md). Release v0.1.0 stops the program on a truncated block.
 
 ## Imports
 

@@ -59,12 +59,12 @@ def main() -> None:
 main()
 ```
 
-An index that does not exist raises `ValueError`. Other malformed input is not handled safely, see [Limitations](limitations.md).
+`decode` raises `ValueError` for an index that does not exist, a truncated block, an integer that is too large, a value outside 0 to 255 and a table size update above the configured size. After an error the table may be partly updated, so close the connection (HTTP/2 `COMPRESSION_ERROR`). Not every malformed input is detected, see [Limitations](limitations.md).
 
 ## Table size
 
-Give `HpackDecoder` the `header_table_size` you announce in your [SETTINGS](settings.md), and `HpackEncoder` a size no larger than the one your peer announced. The size cannot be changed after construction.
+Give `HpackDecoder` the `header_table_size` you announce in your [SETTINGS](settings.md), and `HpackEncoder` a size no larger than the one your peer announced. The configured size cannot be changed after construction. The decoder follows the size updates the peer sends, up to the configured size.
 
 ## Characters
 
-Each character becomes one value equal to its code point. Use characters U+0000 to U+00FF only: a higher code point produces a value above 255, which is not a byte. The decoder likewise turns each byte into one character and does not decode UTF-8.
+Each character becomes one value equal to its code point. Only characters U+0000 to U+00FF can be encoded: `encode` raises `ValueError` for a higher code point and leaves the dynamic table unchanged. Convert other text to bytes yourself, one character per byte. The decoder likewise turns each byte into one character and does not decode UTF-8.
