@@ -1,4 +1,4 @@
-# tigr-http2
+# tigr_http2
 
 An HTTP/2 client for Tigr, with the frame codec, HPACK header compression and SETTINGS codec under it.
 
@@ -11,7 +11,7 @@ The client is on the `main` branch and is not yet in a release.
 ## Install
 
 ```sh
-daomai install tigr-http2
+daomai install tigr_http2
 ```
 
 ## Quick start

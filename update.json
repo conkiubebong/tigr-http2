@@ -1,5 +1,5 @@
 {
-  "name": "tigr-http2",
+  "name": "tigr_http2",
   "description": "HTTP/2 and HPACK: frame codec, header compression, streams and flow control (sans-IO).",
   "latest": "v0.1.0",
   "versions": {

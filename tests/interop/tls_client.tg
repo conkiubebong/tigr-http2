@@ -52,7 +52,7 @@ def _get(addr: str, path: str, profile: str) -> int:
     if client.error() != "":
         print("FAIL " + client.error())
         return 1
-    headers: list[list[str]] = [["user-agent", "tigr-http2-test"], ["accept", "*/*"]]
+    headers: list[list[str]] = [["user-agent", "tigr_http2-test"], ["accept", "*/*"]]
     empty: list[u8] = []
     r: H2Response = client.request("GET", "https", host, path, headers, empty, 30000)
     print("status " + str(r.status) + " error '" + r.error + "' headers " + str(len(r.headers)) + " body " + str(len(r.body)))

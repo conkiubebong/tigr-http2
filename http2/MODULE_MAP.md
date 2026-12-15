@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Distribution `tigr-http2` exposes `import http2`.
+Distribution `tigr_http2` exposes `import http2`.
 
 | Capability | Public API | Verified targets |
 | --- | --- | --- |
